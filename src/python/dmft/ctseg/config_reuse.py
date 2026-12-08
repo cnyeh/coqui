@@ -52,7 +52,7 @@ from h5 import HDFArchive
 import triqs.utility.mpi as mpi
 from coqui import app_log
 
-__all__ = ['read_initial_config', 'warn_restart_rejected', 'save_to_chkpt', 'load_from_chkpt']
+__all__ = ['read_initial_config', 'save_to_chkpt', 'load_from_chkpt']
 
 _CONFIG_GROUP = "ctseg_configs"
 
@@ -85,7 +85,7 @@ def _warning_box(text, level=1):
     app_log(level, "\n" + "\n".join(box) + "\n")
 
 
-def read_initial_config(chkpt, reuse_config, beta, gf_struct, *, label, log_level=1):
+def read_initial_config(chkpt, beta, gf_struct, *, log_level=1):
     """
     Read the configuration of the previous iteration from the checkpoint, if it exists. 
 
@@ -93,17 +93,13 @@ def read_initial_config(chkpt, reuse_config, beta, gf_struct, *, label, log_leve
 
     Parameters
     ----------
-    chkpt : dict or None
+    chkpt : dict
         ``{"h5": solver checkpoint, "impurity": impurity index, "iteration": DMFT iteration,
         "save": bool}``.
-    reuse_config : bool
-        Configuration reuse requested for this impurity.
     beta : float
         Inverse temperature of the solve.
     gf_struct : list of (str, int)
         Block structure of the solve.
-    label : str
-        Names the solve in log messages (e.g. ``"impurity solve"``).
     log_level : int
         ``app_log`` level of the "starting from scratch" warnings (2 for the solves of the
         chemical-potential search, which would otherwise repeat them).
@@ -114,44 +110,23 @@ def read_initial_config(chkpt, reuse_config, beta, gf_struct, *, label, log_leve
         CT-SEG configuration (``None``: start from scratch) and the iteration it
         came from (``-1`` for none).
     """
-    if not reuse_config or chkpt is None:
-        return None, -1
-
     imp, source_iter = chkpt['impurity'], chkpt['iteration'] - 1
     config = load_from_chkpt(chkpt['h5'], source_iter, imp) if source_iter >= 0 else None
     if config is None:
         app_log(log_level, f" No CT-SEG configuration of impurity {imp} at iteration "
-                           f"{source_iter};\n  {label} starts from scratch with the full "
+                           f"{source_iter};\n  the solve starts from scratch with the full "
                            f"n_warmup_cycles\n")
         return None, -1
     n_incompatible = mpi.all_reduce(int(not _compatible(config, beta, gf_struct)))
     if n_incompatible > 0:
-        _warning_box(f"Impurity {imp}, {label}: the CT-SEG configuration of iteration "
+        _warning_box(f"Impurity {imp}: the CT-SEG configuration of iteration "
                      f"{source_iter} is incompatible with this solve on {n_incompatible} of "
                      f"{mpi.size} MPI ranks (a different beta, block structure or number of "
                      f"colors, or spin-flip operators). Falling back to a cold warm-up: every "
                      f"rank starts from scratch with the full n_warmup_cycles.", log_level)
         return None, -1
-    app_log(1, f"Restart: impurity {imp}, {label}, from iteration {source_iter}")
+    app_log(1, f"Restart: impurity {imp}, from iteration {source_iter}")
     return config, source_iter
-
-
-def warn_restart_rejected(chkpt, label, restart_n_warmup_cycles):
-    """
-    Log a boxed warning: CT-SEG did not use the initial configuration on at least one MPI rank
-    (``results.restarted_from_config`` is False). Such a rank found its hybridization determinant
-    singular or non-finite under the new hybridization and ran from the empty configuration with
-    only ``restart_n_warmup_cycles``, so its contribution to this solve is under-thermalized.
-    """
-    imp, source_iter = chkpt['impurity'], chkpt['iteration'] - 1
-    _warning_box(f"Impurity {imp}, {label}: CT-SEG did not use the configuration of iteration "
-                 f"{source_iter} on at least one MPI rank (its hybridization determinant is "
-                 f"singular or not finite under the new hybridization; CT-SEG's own warning names "
-                 f"the rank and block). That rank started from the empty configuration with only "
-                 f"restart_n_warmup_cycles = {restart_n_warmup_cycles}, so its measurements are "
-                 f"under-thermalized. To start this impurity from scratch, set "
-                 f"reuse_config = False or delete "
-                 f"dmft/iter{source_iter}/impurity_{imp}/ctseg_configs.")
 
 
 def _impurity_path(iteration, impurity_index):

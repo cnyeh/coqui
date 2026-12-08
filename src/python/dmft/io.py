@@ -17,21 +17,33 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==========================================================================
 """
+import os
+import sys
+import textwrap
+from contextlib import contextmanager
 from copy import deepcopy
-import triqs.utility.mpi as mpi
+from mpi4py import MPI
 from h5 import HDFArchive
 import numpy as np
 from coqui import app_log
 
+# Python objects read from a checkpoint on the root rank are broadcast with mpi4py: the
+# MpiHandler has no broadcast of Python objects.
+_comm = MPI.COMM_WORLD
 
-# Keys of an impurity block that are agnostic to the solver type; they stay at the top level of
-# the block, every other key is the solver's and goes under its 'solver' table.
+
+# Keys of an impurity block that are CoQui's own; they stay at the top level of the block,
+# every other key is the solver library's and goes under its 'solver' table.
+# 'solver_chemical_potential' holds solver parameters too: those of the chemical-potential search.
 SOLVER_AGNOSTIC_KEYS = frozenset({
-  'solver', 'init_imp_results', 'set_sigma_infty_to_dc', 'degenerate_blk',
-  'degenerate_blk_thresh', 'causal_projection', 'chemical_potential'})
+  'solver', 'solver_chemical_potential', 'suppress_solver_output', 'solver_output_file',
+  'init_imp_results', 'set_sigma_infty_to_dc', 'degenerate_blk',
+  'degenerate_blk_thresh', 'causal_projection', 'chemical_potential', 'real_hamiltonian',
+  'h_int', 'screen_j'})
 # The same for the 'chemical_potential' table: every other key there is a solver-specific
-# parameter of the search and goes under 'solver.mu_search'.
-CHEMICAL_POTENTIAL_AGNOSTIC_KEYS = frozenset({'tolerance'})
+# parameter of the search and goes under 'solver_chemical_potential'.
+CHEMICAL_POTENTIAL_AGNOSTIC_KEYS = frozenset({'tolerance', 'suppress_solver_output',
+                                              'solver_output_file'})
 
 
 def convert_legacy_impurity_block(imp_block, index):
@@ -56,24 +68,24 @@ def convert_legacy_impurity_block(imp_block, index):
       {
         "init_imp_results": "dc",
         "degenerate_blk": [[0, 1]],
+        "screen_j": True,
         "solver": {
           "type": "ctseg",
           "n_cycles": 2000000,
           "n_warmup_cycles": 6000,
-          "length_cycle": 60,
-          "screen_j": True,
-          "mu_search": {
-            "n_cycles": 100000}
+          "length_cycle": 60
           },
+        "solver_chemical_potential": {"n_cycles": 100000},
         "chemical_potential": {"tolerance": 0.1}
       }
 
   The current layout follows three rules: 
   1) only solver-agnostic parameters (``SOLVER_AGNOSTIC_KEYS``) stay at the top level of the block; 
   2) every solver-specific parameter goes under the ``solver`` table, whose ``type`` names the backend; 
-  3) solver-specific parameters of the chemical-potential search go under the ``mu_search`` table 
-     inside ``solver``, so that ``chemical_potential`` holds solver-agnostic parameters only
-     (``CHEMICAL_POTENTIAL_AGNOSTIC_KEYS``, i.e. ``tolerance``).
+  3) the solver parameters that differ in the occupations-only solves of the chemical-potential
+     search go under the ``solver_chemical_potential`` table, beside ``solver``, so that
+     ``chemical_potential`` holds solver-agnostic parameters only
+     (``CHEMICAL_POTENTIAL_AGNOSTIC_KEYS``: ``tolerance`` and the output keys of the search).
 
   The legacy layout is converted, always assuming the solver type is CT-SEG. 
   """
@@ -99,18 +111,19 @@ def convert_legacy_impurity_block(imp_block, index):
     search = {key: value for key, value in mu_block.items()
               if key not in CHEMICAL_POTENTIAL_AGNOSTIC_KEYS}
     if search:
-      if 'mu_search' in block['solver']:
+      if 'solver_chemical_potential' in block:
         raise KeyError(f"io::convert_legacy_impurity_block: impurity block {index} has solver parameters of "
                        f"the chemical-potential search both in 'chemical_potential' "
-                       f"({sorted(search)}, legacy layout) and in 'solver.mu_search'; keep "
-                       f"'solver.mu_search' only")
+                       f"({sorted(search)}, legacy layout) and in 'solver_chemical_potential'; keep "
+                       f"'solver_chemical_potential' only")
       block['chemical_potential'] = {key: value for key, value in mu_block.items()
                                      if key in CHEMICAL_POTENTIAL_AGNOSTIC_KEYS}
-      block['solver'] = dict(block['solver'], mu_search=search)
+      block['solver_chemical_potential'] = search
       app_log(1, f" [WARNING] impurity block {index}: 'chemical_potential' carries solver "
                  f"parameters\n  {sorted(search)} (legacy layout); treating them as the "
-                 f"'solver.mu_search' table.\n  'chemical_potential' holds 'tolerance' only; "
-                 f"move the others under 'solver.mu_search'.\n")
+                 f"'solver_chemical_potential' table.\n  'chemical_potential' holds CoQui's own "
+                 f"keys only; move the others under\n  'solver_chemical_potential', beside "
+                 f"'solver'.\n")
   return block
 
 
@@ -339,6 +352,67 @@ def print_degenerate_blks(deg_blks, gf_struct):
         app_log(1, f"Shell {i}: {subset}\n")
 
 
+@contextmanager
+def redirect_solver_output(output_file=None):
+  """
+  Redirect the native stdout/stderr of an external solver call to ``output_file`` (appended;
+  ``os.devnull`` discards it); a no-op when ``output_file`` is ``None``.
+  """
+  if output_file is None:
+    yield
+    return
+  target = open(output_file, "a", buffering=1)
+  saved_stdout_fd = saved_stderr_fd = None
+  try:
+    try:
+      sys.stdout.flush()
+      sys.stderr.flush()
+    except Exception:
+      pass
+    saved_stdout_fd, saved_stderr_fd = os.dup(1), os.dup(2)
+    os.dup2(target.fileno(), 1)
+    os.dup2(target.fileno(), 2)
+    yield
+  finally:
+    try:
+      if saved_stdout_fd is not None:
+        os.dup2(saved_stdout_fd, 1)
+        os.close(saved_stdout_fd)
+      if saved_stderr_fd is not None:
+        os.dup2(saved_stderr_fd, 2)
+        os.close(saved_stderr_fd)
+    finally:
+      target.close()
+
+
+def print_solver_parameters(imp_index, solver_block, search_block=None):
+  """
+  Log the solver parameters of an impurity block: the solver type, the ``solver`` table as
+  given (``n_cycles`` is the total over the MPI ranks), and the ``solver_chemical_potential``
+  table of the chemical-potential search, if any.
+
+  Parameters
+  ----------
+  imp_index : int
+  solver_block : dict
+      The ``solver`` table, with its ``type``.
+  search_block : dict or None, optional
+      The ``solver_chemical_potential`` table.
+  """
+  def listing(params):
+    return ", ".join(f"{key} = {params[key]!r}" for key in sorted(params))
+
+  params = {key: value for key, value in solver_block.items() if key != "type"}
+  lines = [f"Impurity {imp_index}: solver \"{solver_block['type']}\"",
+           textwrap.fill("parameters: " + listing(params), width=88,
+                         initial_indent="  ", subsequent_indent="    ")]
+  if search_block:
+    lines.append(textwrap.fill("chemical-potential search, as above except: "
+                               + listing(search_block), width=88,
+                               initial_indent="  ", subsequent_indent="    "))
+  app_log(1, "\n".join(lines) + "\n")
+
+
 def save_impurities(dmft_grp, *, impurity_results=None, impurity_inputs=None, solver_data=None,
                     impurity_index=-1, iteration=-1, chkpt_impurity_index=None):
     """
@@ -514,13 +588,13 @@ def resolve_dmft_iteration(h5_filename, iteration):
     if iteration >= 0:
         return iteration
     last = None
-    if mpi.is_master_node():
+    if _comm.Get_rank() == 0:
         with HDFArchive(h5_filename, 'r') as ar:
             dmft_grp = ar["dmft"]
             # "final_iteration": backward compatibility, as in read_impurity_chkpt
             last = dmft_grp["final_iter"] if "final_iter" in dmft_grp else dmft_grp["final_iteration"]
             del dmft_grp  # an open subgroup keeps the file open
-    return int(mpi.bcast(last))
+    return int(_comm.bcast(last))
 
 
 def read_impurity_chkpt(h5_filename, iteration=-1, *, read="both", impurity_indices=None):
@@ -552,7 +626,7 @@ def read_impurity_chkpt(h5_filename, iteration=-1, *, read="both", impurity_indi
     res_tmp, inp_tmp = {}, {}
     num_impurities = -1
 
-    if mpi.is_master_node():
+    if _comm.Get_rank() == 0:
         with HDFArchive(h5_filename, 'r') as ar:
             if iteration == -1:
                 if "final_iter" in ar["dmft"].keys():
@@ -564,7 +638,7 @@ def read_impurity_chkpt(h5_filename, iteration=-1, *, read="both", impurity_indi
 
             iter_grp = ar[f"dmft/iter{iteration}"]
             num_impurities = len([k for k in iter_grp.keys() if k.startswith("impurity_")])
-            mpi.bcast(num_impurities)
+            _comm.bcast(num_impurities)
 
             # Determine which impurities to read
             if impurity_indices is None:
@@ -577,16 +651,16 @@ def read_impurity_chkpt(h5_filename, iteration=-1, *, read="both", impurity_indi
                 if read in {"results", "both"}:
                     res_grp = iter_grp[f"impurity_{i}/results"]
                     res_tmp = read_all_keys(res_grp)
-                    mpi.bcast(res_tmp)
+                    _comm.bcast(res_tmp)
                     impurity_results.append(res_tmp)
 
                 if read in {"inputs", "both"}:
                     inp_grp = iter_grp[f"impurity_{i}/inputs"]
                     inp_tmp = read_all_keys(inp_grp)
-                    mpi.bcast(inp_tmp)
+                    _comm.bcast(inp_tmp)
                     impurity_inputs.append(inp_tmp)
     else:
-        num_impurities = mpi.bcast(num_impurities)
+        num_impurities = _comm.bcast(num_impurities)
 
         # Determine which impurities to read
         if impurity_indices is None:
@@ -596,13 +670,13 @@ def read_impurity_chkpt(h5_filename, iteration=-1, *, read="both", impurity_indi
 
         for _ in impurity_indices:
             if read in {"results", "both"}:
-                res_tmp = mpi.bcast(res_tmp)
+                res_tmp = _comm.bcast(res_tmp)
                 impurity_results.append(res_tmp)
             if read in {"inputs", "both"}:
-                inp_tmp = mpi.bcast(inp_tmp)
+                inp_tmp = _comm.bcast(inp_tmp)
                 impurity_inputs.append(inp_tmp)
 
-    mpi.barrier()
+    _comm.Barrier()
 
     if read == "results":
         return impurity_results
@@ -656,7 +730,7 @@ def update_impurity_results_from_chkpt(impurity_results, h5_filename, iteration=
     - The function ensures that the checkpoint file is complete and not corrupted.
     """
     res_tmp = {}
-    if mpi.is_master_node():
+    if _comm.Get_rank() == 0:
         with HDFArchive(h5_filename, 'r') as ar:
             if iteration == -1:
                 if "final_iter" in ar["dmft"].keys():
@@ -693,16 +767,15 @@ def update_impurity_results_from_chkpt(impurity_results, h5_filename, iteration=
                     app_log(1, f"Checkpoint impurity {imp_index}: the solver objects {legacy} under "
                                f"results/ belong to solver_native_output/ since the impurity-solver\n"
                                f"  interface; they are not loaded (the native arrays are).\n")
-                res_tmp.update({key: value for key, value in loaded.items()
-                                if key not in legacy and key not in _LEGACY_DIAGNOSTIC_KEYS})
-                res_tmp = mpi.bcast(res_tmp)
+                res_tmp = _comm.bcast({key: value for key, value in loaded.items()
+                                       if key not in legacy and key not in _LEGACY_DIAGNOSTIC_KEYS})
                 res.update(res_tmp)
     else:
         for imp_index, res in enumerate(impurity_results):
-            res_tmp = mpi.bcast(res_tmp)
+            res_tmp = _comm.bcast(res_tmp)
             res.update(res_tmp)
 
-    iteration = mpi.bcast(iteration)
+    iteration = _comm.bcast(iteration)
 
     return iteration
 

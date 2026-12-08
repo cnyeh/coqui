@@ -1,6 +1,3 @@
 """
-TRIQS/cthyb (the 4.0.x fork) behind the impurity-solver interface: ``CthybSolver`` (``type = "cthyb"``).
+The solver adapter of TRIQS/cthyb, the 4.0.x fork (``solver.type = "cthyb"``): ``cthyb_adapter``.
 """
-from .cthyb_solver import CthybSolver
-
-__all__ = ['CthybSolver']

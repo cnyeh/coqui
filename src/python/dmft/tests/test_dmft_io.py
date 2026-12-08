@@ -114,14 +114,16 @@ def test_convert_legacy_impurity_block():
     Cases:
       1. Flat block: every key that is not solver-agnostic moves under 'solver' with type "ctseg"; solver-agnostic keys
          stay; the input dict is not modified.
-      2. Flat block with screen_j and reuse_config: both land under 'solver' (they are solver
-         keys), not rejected.
+      2. Flat block with screen_j and reuse_config: reuse_config lands under 'solver' (a solver
+         key), screen_j stays at the top level (it defines the impurity problem, like h_int
+         and real_hamiltonian).
       3. Nested block with a stray key ('n_cycles' beside 'solver'): KeyError naming it.
       4. Nested block without 'type' in solver: KeyError naming 'type'.
       5. Nested block: returned equal to the input.
       6. Legacy chemical_potential carrying solver keys beside tolerance (flat and nested block):
-         those keys move into solver.mu_search, tolerance stays alone, the input is not modified;
-         a block that has both solver.mu_search and such keys raises KeyError naming both.
+         those keys move into solver_chemical_potential beside solver, tolerance stays alone, the input
+         is not modified; a block that has both solver_chemical_potential and such keys raises KeyError
+         naming both.
     """
     flat = {'init_imp_results': 'dc', 'degenerate_blk': [[0, 1]], 'n_cycles': 10,
             'perform_tail_fit': True, 'chemical_potential': {'tolerance': 0.1}}
@@ -130,7 +132,8 @@ def test_convert_legacy_impurity_block():
     assert set(nested) == {'init_imp_results', 'degenerate_blk', 'chemical_potential', 'solver'}
     assert 'solver' not in flat and 'n_cycles' in flat
     nested = convert_legacy_impurity_block(imp_block={'n_cycles': 1, 'screen_j': True, 'reuse_config': True}, index=1)
-    assert nested['solver'] == {'type': 'ctseg', 'n_cycles': 1, 'screen_j': True, 'reuse_config': True}
+    assert nested['solver'] == {'type': 'ctseg', 'n_cycles': 1, 'reuse_config': True}
+    assert nested['screen_j'] is True
     with pytest.raises(KeyError, match="n_cycles"):
         convert_legacy_impurity_block(imp_block={'solver': {'type': 'ctseg'}, 'n_cycles': 1}, index=0)
     with pytest.raises(KeyError, match="type"):
@@ -142,13 +145,14 @@ def test_convert_legacy_impurity_block():
                   {'solver': {'type': 'ctseg', 'n_cycles': 1}, 'chemical_potential': dict(legacy_mu)}):
         nested = convert_legacy_impurity_block(imp_block=block, index=0)
         assert nested['chemical_potential'] == {'tolerance': 0.05}
-        assert nested['solver'] == {'type': 'ctseg', 'n_cycles': 1,
-                                    'mu_search': {'n_cycles': 100, 'n_warmup_cycles': 10}}
-        assert block['chemical_potential'] == legacy_mu and 'mu_search' not in block.get('solver', {})
-    with pytest.raises(KeyError, match="mu_search"):
-        convert_legacy_impurity_block(imp_block={'solver': {'type': 'ctseg', 'mu_search': {'n_cycles': 5}},
+        assert nested['solver'] == {'type': 'ctseg', 'n_cycles': 1}
+        assert nested['solver_chemical_potential'] == {'n_cycles': 100, 'n_warmup_cycles': 10}
+        assert block['chemical_potential'] == legacy_mu and 'solver_chemical_potential' not in block
+    with pytest.raises(KeyError, match="solver_chemical_potential"):
+        convert_legacy_impurity_block(imp_block={'solver': {'type': 'ctseg'}, 'solver_chemical_potential': {'n_cycles': 5},
                                        'chemical_potential': dict(legacy_mu)}, index=0)
-    assert 'solver' in SOLVER_AGNOSTIC_KEYS and 'screen_j' not in SOLVER_AGNOSTIC_KEYS
+    assert {'solver', 'solver_chemical_potential', 'screen_j', 'h_int', 'real_hamiltonian'} <= SOLVER_AGNOSTIC_KEYS
+    assert 'n_cycles' not in SOLVER_AGNOSTIC_KEYS
 
 
 def test_write_impurity_results_and_solver_native_output(tmp_path):

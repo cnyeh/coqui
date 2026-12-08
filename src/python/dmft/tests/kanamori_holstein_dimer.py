@@ -45,9 +45,11 @@ it does not depend on the spin-flip and pair-hopping terms; the dynamic self-ene
 what a test of a non-density ``h_int`` has to see.
 
 Everything is a dense matrix in NumPy: 8 fermionic modes (256 states) x (n_boson + 1) boson
-states. Energies in Hartree, as in the package. The colour order is that of ``GF_STRUCT``.
+states. The Hamiltonian conserves the number of electrons of each spin (impurity plus bath), so
+it is diagonalized sector by sector (25 sectors, the largest of 36 x (n_boson + 1) states).
+Energies in Hartree, as in the package. The colour order is that of ``GF_STRUCT``.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, astuple
 
 import numpy as np
 
@@ -158,7 +160,11 @@ def build_hamiltonian(params):
                  + params.eps_b * n_bath + params.V * hopping + params.V_01 * cross
                  + params.omega0 * bosonic(boson.T @ boson) + params.g * (charge @ displacement))
   colours = [fermionic(d_ops[COLOR_SPIN[c]][COLOR_ORBITAL[c]]) for c in range(4)]
-  return hamiltonian, {"d": colours, "X": displacement, "v_abcd": v_abcd}
+  # the conserved electron numbers of each spin, impurity plus bath, as one integer per basis state
+  n_spin = [np.diag(sum(d_ops[s][a].T @ d_ops[s][a] + c_ops[s][a].T @ c_ops[s][a] for a in range(NORB)))
+            for s in range(2)]
+  sector = np.repeat(np.rint(5 * n_spin[0] + n_spin[1]).astype(int), nb)
+  return hamiltonian, {"d": colours, "X": displacement, "v_abcd": v_abcd, "sector": sector}
 
 
 def hartree_fock_sigma_infty(v_abcd, rho):
@@ -191,25 +197,75 @@ def hartree_fock_sigma_infty(v_abcd, rho):
 class KanamoriED:
   """Thermal expectation values and Lehmann functions of the two-orbital impurity."""
 
+  # the diagonalization of the most recent parameter set, shared by every instance built with it
+  # (a test builds the reference and, through ``make_problem``, the problem from the same model)
+  _cached_key = None
+  _cached_state = None
+
   def __init__(self, params):
+    key = astuple(params)
+    if key == KanamoriED._cached_key:
+      self.__dict__ = KanamoriED._cached_state
+      return
     self.params = params
     hamiltonian, ops = build_hamiltonian(params)
-    energies, vectors = np.linalg.eigh(hamiltonian)
+    # basis states ordered by sector: the Hamiltonian is block diagonal in that order
+    order = np.argsort(ops["sector"], kind="stable")
+    labels = ops["sector"][order]
+    starts = np.flatnonzero(np.r_[True, labels[1:] != labels[:-1]])
+    self._bounds = list(zip(starts, np.r_[starts[1:], len(labels)]))
+    hamiltonian = hamiltonian[order][:, order]
+    in_blocks = sum(float(np.sum(hamiltonian[a:b, a:b]**2)) for a, b in self._bounds)
+    if abs(in_blocks - float(np.sum(hamiltonian**2))) > 1e-10 * in_blocks:
+      raise ValueError("kanamori_holstein_dimer::KanamoriED: the Hamiltonian couples sectors of "
+                       "different electron numbers per spin")
+    energies = np.empty(len(labels))
+    vectors = []
+    for a, b in self._bounds:
+      energies[a:b], block_vectors = np.linalg.eigh(hamiltonian[a:b, a:b])
+      vectors.append(block_vectors)
     energies = energies - energies.min()
     self.energies = energies
     self.weights = np.exp(-params.beta * energies)
     self.partition = self.weights.sum()
     self.v_abcd = ops["v_abcd"]
-    self.d = [vectors.T @ op @ vectors for op in ops["d"]]       # annihilation operators, eigenbasis
-    self.x_mean = float(np.sum(self.weights * np.diag(vectors.T @ ops["X"] @ vectors)) / self.partition)
+    # annihilation operators in the eigenbasis: one block per pair of sectors they connect
+    self.d = []
+    for op in ops["d"]:
+      op = op[order][:, order]
+      rotated = np.zeros_like(op)
+      for (a, b), left in zip(self._bounds, vectors):
+        for (c, d), right in zip(self._bounds, vectors):
+          block = op[a:b, c:d]
+          if block.any():
+            rotated[a:b, c:d] = left.T @ block @ right
+      self.d.append(rotated)
+    displacement = ops["X"][order][:, order]
+    x_diag = np.concatenate([np.einsum("mn,mn->n", block_vectors, displacement[a:b, a:b] @ block_vectors)
+                             for (a, b), block_vectors in zip(self._bounds, vectors)])
+    self.x_mean = float(np.sum(self.weights * x_diag) / self.partition)
+    self._rho = None
+    self._references = {}
+    KanamoriED._cached_key, KanamoriED._cached_state = key, self.__dict__
 
   def density_matrix(self):
     """``rho[c, c'] = <d^+_c d_c'>`` over the four colours."""
-    rho = np.zeros((4, 4))
-    for c in range(4):
-      for cp in range(4):
-        rho[c, cp] = np.sum(self.weights * np.diag(self.d[c].T @ self.d[cp])) / self.partition
-    return rho
+    if self._rho is None:
+      rho = np.zeros((4, 4))
+      for c in range(4):
+        for cp in range(4):
+          # the thermal trace of d^+_c d_c' needs the diagonal of the product only
+          rho[c, cp] = np.dot((self.d[c] * self.d[cp]).sum(axis=0), self.weights) / self.partition
+      self._rho = rho
+    return self._rho.copy()
+
+  def _density_operator(self, c):
+    """``d^+_c d_c`` in the eigenbasis; it is block diagonal in the sectors."""
+    out = np.zeros_like(self.d[c])
+    for a, b in self._bounds:
+      column = self.d[c][:, a:b]
+      out[a:b, a:b] = column.T @ column
+    return out
 
   def occupations(self):
     return np.diag(self.density_matrix()).copy()
@@ -254,7 +310,7 @@ class KanamoriED:
     degenerate = np.abs(de) < 1e-12
     static = np.where(degenerate, beta * self.weights[:, None] / self.partition,
                       dw / np.where(degenerate, 1.0, -de))
-    densities = [sum(self.d[c].T @ self.d[c] for c in range(4) if COLOR_ORBITAL[c] == i) for i in range(NORB)]
+    densities = [sum(self._density_operator(c) for c in range(4) if COLOR_ORBITAL[c] == i) for i in range(NORB)]
     occ_orb = np.array([np.sum(self.weights * np.diag(n_i)) / self.partition for n_i in densities])
     out = np.zeros((len(nu), NORB, NORB))
     for i in range(NORB):
@@ -287,9 +343,20 @@ class KanamoriED:
     ``delta_iw``, ``Sigma_iw`` and ``Sigma_dyn_iw`` are the colour-diagonal forms of ``t = V_01 = 0``
     (``G_iw`` is always the exact diagonal); ``Sigma_iw_full``, ``Sigma_infty_full`` and
     ``Sigma_dyn_iw_full`` are the colour matrices, exact for every ``t`` and ``V_01``.
+
+    The result is computed once per pair of meshes; every call returns a new dict of the same
+    arrays.
     """
     p = self.params
     wn_f = iaft.wn_mesh('f')
+    wn_b = iaft.wn_mesh('b', positive_only=True)[:n_bose]
+    key = (tuple(int(n) for n in wn_f), tuple(int(n) for n in wn_b))
+    if key not in self._references:
+      self._references[key] = self._reference(wn_f, wn_b)
+    return dict(self._references[key])
+
+  def _reference(self, wn_f, wn_b):
+    p = self.params
     iw = 1j * np.pi * wn_f / p.beta
     green_full = self.green_matrix(wn_f)
     green = np.einsum("wcc->wc", green_full)
@@ -313,7 +380,6 @@ class KanamoriED:
     # the density-density channel: chi summed over spins per orbital pair, U_dd = V_dd + u(nu)
     # between opposite spins (v[i, i, j, j]), Pi = chi (U chi - 1)^-1 and W = U - U chi U - V_dd as
     # matrices over the orbitals, the convention of the backends' pi_w_from_chi
-    wn_b = iaft.wn_mesh('b', positive_only=True)[:n_bose]
     nu = np.pi * wn_b / p.beta
     chi_dd = self.chi_nn(wn_b)
     u_iw = -2.0 * p.g**2 * p.omega0 / (p.omega0**2 + nu**2)
@@ -364,12 +430,9 @@ def make_problem(params, iaft, *, dlr_wmax, dlr_eps, degenerate_blk="all", gf_st
     for b in range(NORB):
       u_weiss[:, a, a, b, b] = u_iw
   occ = ref["occupations"]                                        # colour order of GF_STRUCT
-  occupations_sab = np.zeros((2, NORB, NORB))
-  for c in range(4):
-    occupations_sab[COLOR_SPIN[c], COLOR_ORBITAL[c], COLOR_ORBITAL[c]] = occ[c]
   return ImpurityProblem(
-    gf_struct=list(gf_struct), beta=params.beta, iaft=iaft, dlr_wmax=dlr_wmax, dlr_eps=dlr_eps,
+    gf_struct=list(gf_struct), iaft=iaft, dlr_wmax=dlr_wmax, dlr_eps=dlr_eps,
     h0_sab=np.array([h0] * 2, dtype=complex), delta_wsab=delta,
     v_abcd=kanamori_tensor(params.U, params.Uprime, params.J).astype(complex),
-    u_weiss_wabcd=u_weiss, target_density=float(occ.sum()), occupations_sab=occupations_sab,
+    u_weiss_wabcd=u_weiss, target_density=float(occ.sum()),
     degenerate_blk=[np.array(group) for group in degenerate_blk] if degenerate_blk else None)

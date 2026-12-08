@@ -1,10 +1,12 @@
 """
-CT-HYB backend with matrix-valued blocks (coqui.dmft.cthyb.CthybSolver, offdiag_delta): h0 and
+CT-HYB backend with matrix-valued blocks (coqui.dmft.cthyb.cthyb_adapter, offdiag_delta): h0 and
 Delta off-diagonal inside a block, checked against the exactly solvable two-orbital Kanamori–Holstein
 impurity.
 Serial: python -m pytest <this file> -v     (from outside the repository)
 MPI:    mpirun -n 2 python -m pytest <this file> -v
 """
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
@@ -13,9 +15,8 @@ pytest.importorskip("triqs_cthyb", reason="triqs_cthyb is required for this back
 pytest.importorskip("coqui._lib.iaft_module", reason="the DLR IAFT binding is required")
 
 from triqs.utility import mpi
-from coqui.dmft.cthyb import CthybSolver
-from coqui.dmft.cthyb.cthyb_solver import _warn_offdiag_h0_without_delta
-from coqui.dmft.cthyb.cthyb_utils import density_from_g_tau, density_matrix_sector_mask
+from coqui.dmft.cthyb import cthyb_adapter
+from coqui.dmft.cthyb.move_to_triqs_cthyb import density_from_g_tau, density_matrix_sector_mask
 from coqui.dmft.triqs_utils import problem_to_triqs
 from coqui.dmft.tests.kanamori_holstein_dimer import (KanamoriParams, KanamoriED, make_iaft, make_problem,
                                                       GF_STRUCT, GF_STRUCT_BLOCKS, COLOR_SPIN)
@@ -34,11 +35,11 @@ from coqui.dmft.tests.kanamori_holstein_dimer import (KanamoriParams, KanamoriED
 # larger of the two samples; the test passes at 1 and 2 ranks with them (different samples, since
 # n_cycles is the total over ranks and the seed is rank-dependent).
 _SOLVER = {"n_cycles": 200000, "n_warmup_cycles": 5000, "length_cycle": 50, "random_seed": 11,
-           "n_tau_bosonic": 10001, "dyn_n_l": 100, "h_int": "kanamori"}
+           "n_tau_bosonic": 10001, "dyn_n_l": 100}
 _TOL = {"density": 0.07, "g00_rel": 0.01, "g01": 0.015, "sigma00": 0.05, "sigma01_bound": 0.13,
         "sigma_infty00": 0.01, "sigma_infty01": 5e-3, "w_rel": 0.7}
 _CHEAP = {"n_cycles": 20000, "n_warmup_cycles": 1000, "length_cycle": 20, "random_seed": 11,
-          "n_tau_bosonic": 10001, "dyn_n_l": 100, "h_int": "kanamori"}
+          "n_tau_bosonic": 10001, "dyn_n_l": 100}
 
 
 def _i0(wn):
@@ -46,14 +47,14 @@ def _i0(wn):
   return int(np.argmin(np.where(wn > 0, wn, np.inf)))
 
 
-def test_cthyb_offdiag_delta(monkeypatch):
-  """CthybSolver.solve with one 2x2 block per spin reproduces the exact solution of an impurity whose
+def test_cthyb_offdiag_delta():
+  """cthyb_adapter.solve with one 2x2 block per spin reproduces the exact solution of an impurity whose
   h0 and Delta are both off-diagonal, and warns about a block whose h0 couples what Delta does not.
 
   Setup: the two-orbital Kanamori–Holstein impurity (beta 20, U 2, U' 0.6, J 0.7, V 1, one retarded
   pole) with the inter-orbital hopping t = 0.15 and the cross hybridization V_01 = 0.15, in the
   layout GF_STRUCT_BLOCKS [("up_0", 2), ("down_0", 2)] with degenerate_blk [[0, 1]]; the budget
-  _SOLVER; CthybSolver instances for comm_size = the MPI size.
+  _SOLVER.
 
   Cases (2 and 3 are independent of 1):
     1. Production solve, h_int "kanamori": validate(problem); the density, the 2x2 matrices G(iw0),
@@ -64,18 +65,12 @@ def test_cthyb_offdiag_delta(monkeypatch):
        1e-12: the Hamiltonian is real, and make_hermitian keeps that); W at iv0 and iv1 within
        _TOL["w_rel"] of ED; Pi of shape (nw_b, 2, 2) and finite. Two things this case cannot see:
        the density matrix holds every element here (t mixes the sectors of h_loc), so the
-       G(tau = 0-) fallback of solve is not taken (case 4); and the retarded interaction of
+       G(tau = 0-) fallback of solve is not taken (case 2); and the retarded interaction of
        make_problem is the same for every colour pair, so a permuted D0_tau fill would give the same
-       W (test_fill_d0_tau).
-    2. _warn_offdiag_h0_without_delta (app_log replaced by a recorder) on the converted inputs
-       logs nothing for a block with h0 and Delta both diagonal (t = V_01 = 0), for h0 and Delta
-       both off-diagonal (the problem of case 1), and for size-1 blocks whatever h0 does between
-       them (t = 0.15 in GF_STRUCT); for t = 0.15 and V_01 = 0 in the block layout it logs one
-       [WARNING] per spin block naming "Delta is diagonal" (the hybridization expansion cannot
-       measure the off-diagonal G of such a block, so Sigma would be wrong).
-    3. The fallback of solve: the impurity with t = 0 and V_01 = 0.3 (c+_0 c_1 changes the sector
+       W.
+    2. The fallback of solve: the impurity with t = 0 and V_01 = 0.3 (c+_0 c_1 changes the sector
        of h_loc, so the density matrix lacks the off-diagonal element) solved at the cheap budget
-       _CHEAP (no accuracy claim): solver_data["rho_blocks"] holds, in every block, the diagonal of
+       _CHEAP (no accuracy claim): solver_data["density_matrix"] holds, in every block, the diagonal of
        the solver's density matrix (orbital_occupations) and the off-diagonal of
        density_from_g_tau(solver_data["G_tau"]) to 1e-12, i.e. the elements the sector mask marks
        missing come from G(tau = 0-) and the others do not.
@@ -92,8 +87,7 @@ def test_cthyb_offdiag_delta(monkeypatch):
   sigma_infty_ex = ref["Sigma_infty_full"][np.ix_(up, up)]
   assert abs(g_ex[0, 1]) > 0.05 and abs(sigma_infty_ex[0, 1]) > 0.05
 
-  result = CthybSolver(dict(_SOLVER), comm_size=mpi.size).solve(problem, occupations_only=False,
-                                                              chkpt=None)
+  result = cthyb_adapter.solve(replace(problem, h_int="kanamori"), dict(_SOLVER), chkpt=None)
   result.validate(problem)
   assert abs(result.density - ref["occupations"].sum()) < _TOL["density"]
   g = result.G_iw_data[0][i0]
@@ -115,28 +109,14 @@ def test_cthyb_offdiag_delta(monkeypatch):
   pi = result.Pi_iw_data[0]
   assert pi.shape == (len(iaft.wn_mesh('b', positive_only=True)), 2, 2) and np.isfinite(pi).all()
 
-  def inputs_of(t, v_01, gf_struct):
-    prob = make_problem(KanamoriParams(t=t, V_01=v_01), iaft, dlr_wmax=20.0, dlr_eps=1e-10,
-                        degenerate_blk=None, gf_struct=gf_struct)
-    return problem_to_triqs(prob, h_int_kind="kanamori", screen_j=False, real_hamiltonian=True)
-  logged = []
-  monkeypatch.setattr("coqui.dmft.cthyb.cthyb_solver.app_log", lambda level, msg: logged.append(msg))
-  for t, v_01, gf_struct in ((0.0, 0.0, GF_STRUCT_BLOCKS), (0.15, 0.15, GF_STRUCT_BLOCKS),
-                             (0.15, 0.0, GF_STRUCT)):
-    _warn_offdiag_h0_without_delta(inputs_of(t, v_01, gf_struct), gf_struct, h0_tol=1e-6, delta_rel_tol=1e-8)
-  assert logged == []
-  _warn_offdiag_h0_without_delta(inputs_of(0.15, 0.0, GF_STRUCT_BLOCKS), GF_STRUCT_BLOCKS, h0_tol=1e-6,
-                                 delta_rel_tol=1e-8)
-  assert len(logged) == 2 and all("[WARNING]" in msg and "Delta is diagonal" in msg for msg in logged)
-
   from triqs_cthyb.util import orbital_occupations
   sector = make_problem(KanamoriParams(t=0.0, V_01=0.3), iaft, dlr_wmax=20.0, dlr_eps=1e-10,
                         degenerate_blk=((0, 1),), gf_struct=GF_STRUCT_BLOCKS)
-  cheap = CthybSolver(dict(_CHEAP), comm_size=mpi.size).solve(sector, occupations_only=False, chkpt=None)
+  cheap = cthyb_adapter.solve(replace(sector, h_int="kanamori"), dict(_CHEAP), chkpt=None)
   rho_g = density_from_g_tau(G_tau=cheap.solver_data["G_tau"], gf_struct=GF_STRUCT_BLOCKS, dlr_wmax=20.0,
                              dlr_eps=1e-10)
   for blk, (name, _) in enumerate(GF_STRUCT_BLOCKS):
-    rho = cheap.solver_data["rho_blocks"][blk]
+    rho = cheap.solver_data["density_matrix"][blk]
     assert np.abs(np.diag(rho) - cheap.orbital_occupations[name]).max() < 1e-12
     off = ~np.eye(2, dtype=bool)
     assert np.abs(rho[off] - rho_g[blk][off]).max() < 1e-12

@@ -579,10 +579,10 @@ def symmetrize_blk_mat(blk_mat, deg_blk):
     return blk_mat_sym
 
 
-def symmetrize_h0_op(h0_op, deg_blk, gf_struct):
+def symmetrize_h0_op(h0_op, deg_blk, gf_struct, force_real=True):
     h0_blk_mat = block_matrix_from_op(h0_op, gf_struct)
     h0_blk_sym = symmetrize_blk_mat(h0_blk_mat, deg_blk)
-    return blk_h0_to_h0_operator(h0_blk_sym, gf_struct)
+    return blk_h0_to_h0_operator(h0_blk_sym, gf_struct, force_real)
 
 
 def symmetrize_h_int_op(h_int_op, deg_blk, gf_struct):
@@ -864,7 +864,7 @@ def _log_dropped_elements(problem, *, h_int_kind, screen_j, real_hamiltonian):
     imag_delta_tau = float(np.abs(problem.iaft.w_to_tau(problem.delta_wsab, 'f').imag).max())
     lines.append(f"  dropped imaginary parts          : h0 {imag_h0:.2e}, "
                  f"Delta(tau) {imag_delta_tau:.2e} Ha")
-  app_log(1, "Impurity problem reduced for the solver (h_int = " + h_int_kind + "):\n"
+  app_log(1, "Impurity problem as converted for the solver (h_int = " + h_int_kind + "):\n"
              + "\n".join(lines) + "\n")
   between = max(h0_between_blocks, delta_between_blocks)
   # an h0/Delta element between two blocks above this is physics, not downfolding noise (~1e-5 Ha)
@@ -873,10 +873,10 @@ def _log_dropped_elements(problem, *, h_int_kind, screen_j, real_hamiltonian):
     app_log(1, f" [WARNING] the impurity problem couples orbitals of different gf_struct blocks "
                f"({between:.2e} Ha, far above\n  the numerical noise of a downfolding); the block "
                f"structure drops that coupling. Use blocks that contain the coupled\n  orbitals "
-               f"with a backend that accepts them (offdiag_delta).\n")
+               f"with a backend that accepts blocks of size above 1.\n")
 
 
-def problem_to_triqs(problem, *, h_int_kind="density", screen_j=False, real_hamiltonian=True):
+def problem_to_triqs(problem):
   """
   Build the TRIQS containers of an ``ImpurityProblem``.
 
@@ -890,21 +890,21 @@ def problem_to_triqs(problem, *, h_int_kind="density", screen_j=False, real_hami
     - block-diagonal in ``gf_struct`` and spin-diagonal (two spin blocks ``up`` and ``down``),
       matrix-valued inside a block;
     - elements between two ``gf_struct`` blocks are dropped;
-    - the imaginary parts are dropped when ``real_hamiltonian`` is set;
+    - the imaginary parts are dropped for a real problem (``problem.real_hamiltonian``);
     - ``mu_shift`` is subtracted from the diagonal of h0.
-  - Static Coulomb interaction, its form is set by ``h_int_kind``:
+  - Static Coulomb interaction, its form is set by ``problem.h_int``:
     - ``"density"``: density-density-only interactions
     - ``"kanamori"``: Hubbard-Kanamori interactions
     - ``"full"``: general four-index interactions
     - currently, assume the same interaction for both spins.
-    - the imaginary parts are dropped when ``real_hamiltonian`` is set; 
+    - the imaginary parts are dropped for a real problem;
   - Retarded interaction:
     - currently, only the density-density part is supported. (extension will be addressed in the future)
-    - the exchange part is folded into the same-spin channel when ``screen_j`` is set;
+    - the exchange part is folded into the same-spin channel when ``problem.screen_j`` is set;
 
   When ``problem.degenerate_blk`` is given, h0, Delta and the retarded interaction are
   symmetrized over the degenerate groups of blocks. The static interaction is symmetrized only
-  for ``h_int_kind = "density"``: the symmetrization of a Kanamori or full operator is not
+  for ``h_int = "density"``: the symmetrization of a Kanamori or full operator is not
   implemented yet.
 
   Each part is built by its own builder (``h0_operator``, ``delta_block_gf``,
@@ -914,14 +914,11 @@ def problem_to_triqs(problem, *, h_int_kind="density", screen_j=False, real_hami
   Parameters
   ----------
   problem : ImpurityProblem
-  h_int_kind : {"density", "kanamori", "full"}, optional
-      The form of the static interaction, see above. Default ``"density"``.
-  screen_j : bool, optional
-      Keep the retarded exchange in the same-spin channel of ``u_weiss_iw`` (as in
-      ``dynamic_4idx_u_to_dd_basis``). Default ``False``.
-  real_hamiltonian : bool, optional
-      Drop the imaginary parts of h0 and Delta(tau) and the interactions. 
-      Default ``True``.
+      Beside its arrays, its ``h_int`` (``"density"``, ``"kanamori"`` or ``"full"``) sets the
+      form of the static interaction, its ``screen_j`` keeps the retarded exchange in the
+      same-spin channel of ``u_weiss_iw`` (as in ``dynamic_4idx_u_to_dd_basis``), and its
+      ``real_hamiltonian`` decides whether the imaginary parts of h0, Delta(tau) and the
+      interactions are dropped.
 
   Returns
   -------
@@ -931,9 +928,11 @@ def problem_to_triqs(problem, *, h_int_kind="density", screen_j=False, real_hami
   Raises
   ------
   ValueError
-      For an unknown ``h_int_kind``.
+      For an unknown ``problem.h_int``.
   """
   gf_struct = problem.gf_struct
+  real_hamiltonian = bool(problem.real_hamiltonian)
+  h_int_kind, screen_j = problem.h_int, bool(problem.screen_j)
   if h_int_kind not in ("density", "kanamori", "full"):
     raise ValueError(f"triqs_utils::problem_to_triqs: h_int must be density, kanamori or full, "
                      f"got {h_int_kind!r}")
@@ -959,7 +958,7 @@ def problem_to_triqs(problem, *, h_int_kind="density", screen_j=False, real_hami
   # symmetrize over degenerate blocks if given
   if problem.degenerate_blk is not None:
     delta_gf = modest.symmetrize(delta_gf, problem.degenerate_blk)
-    h0_op = symmetrize_h0_op(h0_op, problem.degenerate_blk, gf_struct)
+    h0_op = symmetrize_h0_op(h0_op, problem.degenerate_blk, gf_struct, force_real=real_hamiltonian)
     if h_int_kind == "density":
       h_int = symmetrize_h_int_op(h_int, problem.degenerate_blk, gf_struct)
     else:

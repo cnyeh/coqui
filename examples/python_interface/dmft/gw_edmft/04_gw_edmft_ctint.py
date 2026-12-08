@@ -1,10 +1,9 @@
 """
 GW+EDMFT on SrVO3 with the CT-INT impurity solver (TRIQS/ctint).
 
-CT-INT expands in the interaction, so its cost is set by the expansion order (roughly beta 
-times the interaction) and it suits weakly correlated impurities. Its self-energy comes from 
-the measured M(tau) without a Dyson inversion and needs no tail fit. For the t2g shell of 
-SrVO3 the sign problem is uncontrolled, so this script documents the call rather than a 
+The cost of CT-INT is set by the expansion order (roughly beta times the interaction). 
+This makes it suitable for weakly correlated impurities. For the t2g shell of SrVO3, 
+the sign problem here is uncontrolled, so this script documents the call rather than a 
 converging setup.
 
     mpirun -n N python 04_gw_edmft_ctint.py
@@ -56,7 +55,7 @@ gw_edmft_params = {
 
         "impurity": [{
             "init_imp_results": "dc",
-            "degenerate_blk": [[0, 1, 2, 3, 4, 5]],
+            "degenerate_blk_thresh": 0.001,
             "chemical_potential": {"tolerance": 0.1},   # search tolerance, in electrons
 
             # CT-INT: the tau grids follow the impurity DLR mesh
@@ -68,12 +67,13 @@ gw_edmft_params = {
                 # short cycle only adds correlated measurements
                 "length_cycle": 2000,
                 "n_tau_chi2": 1001,            # tau points of the density correlator
-                # shifts of the interaction vertices: "half_filling" keeps the Monte Carlo sign at
-                # any filling; the default "occupation" gives a far lower expansion order, but
+                # shifts of the interaction vertices: "trivial" keeps the Monte Carlo sign at
+                # any filling; the default "automatic" gives a far lower expansion order, but
                 # only for almost empty or full orbitals, which the t2g shell (1/6 filled) is not
-                "alpha_mode": "half_filling",
-                "mu_search": {"n_cycles": 10000},
+                "alpha_mode": "trivial",
             },
+            # solver parameters of the chemical-potential search, where they differ from "solver"
+            "solver_chemical_potential": {"n_cycles": 10000},
         }],
     },
 }

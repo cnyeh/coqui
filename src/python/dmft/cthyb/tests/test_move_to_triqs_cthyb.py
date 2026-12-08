@@ -1,9 +1,12 @@
 """
-CT-HYB backend helpers (coqui.dmft.cthyb.cthyb_utils): the Lang-Firsov kernel check against a closed
-form, the Dyson self-energy from an exact G(tau), the tail-fit window and the density correlator.
+Post-processing helpers of coqui.dmft.cthyb.move_to_triqs_cthyb (the Dyson self-energy from an
+exact G(tau), the tail-fit window, the density matrix, the density correlator) and the mesh sizes
+of the adapter.
 Serial: python -m pytest <this file> -v     (from outside the repository)
 MPI:    mpirun -n 2 python -m pytest <this file> -v
 """
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
@@ -11,64 +14,14 @@ pytest.importorskip("triqs", reason="triqs is required for dmft tests")
 pytest.importorskip("coqui._lib.iaft_module", reason="the DLR IAFT binding is required")
 
 from triqs.gfs import Gf, BlockGf, Block2Gf, MeshImFreq, MeshImTime, MeshDLRImFreq, make_gf_from_fourier
-from coqui.dmft.cthyb.cthyb_utils import (legendre_kernel_error, kernel_error_from_block2gf, sigma_from_g_tau,
-                                          density_from_g_tau, density_matrix_sector_mask, fill_d0_tau,
-                                          g_iw_from_g_tau,
-                                          resolve_tail_fit_window, chi_from_q_tau, kernel_mirror_mismatch,
-                                          legendre_coeffs_of_interpolant, kernel_from_d, resolve_meshes)
-from coqui.dmft.qmc_postproc import d0_tau_colors
+import triqs_modest as modest
+from triqs.operators import n, c, c_dag
+from coqui.dmft.cthyb import move_to_triqs_cthyb as mt
+from coqui.dmft.cthyb.move_to_triqs_cthyb import (sigma_from_g_tau, density_from_g_tau, density_matrix_sector_mask,
+                                                  g_iw_from_g_tau, resolve_tail_fit_window, chi_from_q_tau)
 from coqui.dmft.triqs_utils import problem_to_triqs
 from coqui.dmft.tests.hubbard_holstein_dimer import DimerParams, DimerED, make_iaft, make_problem
 from coqui.dmft.tests import kanamori_holstein_dimer as kanamori
-
-
-def test_legendre_kernel_error():
-  """legendre_kernel_error measures the Lang-Firsov kernel's truncation error against the exact kernel.
-
-  Setup: a single-pole retarded D(tau) = -c cosh(w (tau - beta/2)) / sinh(w beta / 2) on 10001 points
-  (beta 20, w 1, c 0.98; its Fourier transform at nu = 0 is -2c/w = -1.96), one colour pair; the exact
-  kernel is integrated from D on 400001 points.
-
-  Cases:
-    1. With n_l = 300 the max kernel error is below 1e-6 Ha and the static shift
-       K'(0) = -(2/beta) int (beta - tau) D is matched to 1e-6 (the truncation is converged); k_max
-       is positive.
-    2. With n_l = 4 the error exceeds 1e-3 (the check sees a truncated kernel).
-  """
-  beta, w, c = 20.0, 1.0, 0.98
-  tau = np.linspace(0.0, beta, 10001)
-  D_tau = (-c * np.cosh(w * (tau - beta / 2)) / np.sinh(w * beta / 2))[:, None, None]
-  tau_f = np.linspace(0.0, beta, 400001)
-  D_fine = (-c * np.cosh(w * (tau_f - beta / 2)) / np.sinh(w * beta / 2))[:, None, None]
-  err, k_max, dkp0 = legendre_kernel_error(D_tau=D_tau, beta=beta, n_l=300, D_fine=D_fine)
-  assert k_max > 0 and err.max() < 1e-6 and np.abs(dkp0).max() < 1e-6
-  err4, _, _ = legendre_kernel_error(D_tau=D_tau, beta=beta, n_l=4, D_fine=D_fine)
-  assert err4.max() > 1e-3
-
-
-def test_kernel_mirror_mismatch():
-  """kernel_mirror_mismatch is the largest difference between the solver's Legendre kernel
-  coefficients and the Python mirror kernel_from_d(legendre_coeffs_of_interpolant(D, n_l), beta).
-
-  Setup: the single-pole D(tau) of test_legendre_kernel_error on 1001 points, two colours with the
-  same D, n_l = 20; K_n built from the mirror itself.
-
-  Cases:
-    1. K_n equal to the mirror for every pair: 0.
-    2. One pair's coefficients shifted by 1e-3: 1e-3 (to 1e-12).
-    3. K_n None or empty: None (the solver did not expose a kernel).
-  """
-  beta, w, c, n_l = 20.0, 1.0, 0.98, 20
-  tau = np.linspace(0.0, beta, 1001)
-  d = -c * np.cosh(w * (tau - beta / 2)) / np.sinh(w * beta / 2)
-  d_tau = np.repeat(np.repeat(d[:, None, None], 2, axis=1), 2, axis=2)
-  mirror = kernel_from_d(legendre_coeffs_of_interpolant(d, n_l), beta)
-  K_n = [[mirror.tolist(), mirror.tolist()], [mirror.tolist(), mirror.tolist()]]
-  assert kernel_mirror_mismatch(K_n=K_n, d_tau=d_tau, beta=beta, n_l=n_l) == 0.0
-  K_n[1][0] = (mirror + 1e-3).tolist()
-  assert abs(kernel_mirror_mismatch(K_n=K_n, d_tau=d_tau, beta=beta, n_l=n_l) - 1e-3) < 1e-12
-  assert kernel_mirror_mismatch(K_n=None, d_tau=d_tau, beta=beta, n_l=n_l) is None
-  assert kernel_mirror_mismatch(K_n=[], d_tau=d_tau, beta=beta, n_l=n_l) is None
 
 
 @pytest.fixture(scope="module")
@@ -79,53 +32,8 @@ def dimer():
   ed = DimerED(params)
   ref = ed.reference(iaft)
   problem = make_problem(params, iaft, dlr_wmax=20.0, dlr_eps=1e-10, degenerate_blk=((0, 1),))
-  inputs = problem_to_triqs(problem, h_int_kind="density", screen_j=False, real_hamiltonian=True)
+  inputs = problem_to_triqs(problem)
   return params, ed, ref, problem, inputs
-
-
-def test_kernel_error_from_block2gf(dimer):
-  """kernel_error_from_block2gf gives the dense result of legendre_kernel_error pair by pair.
-
-  Setup: the dimer's retarded interaction (Block2Gf from problem_to_triqs), n_tau_bosonic 10001,
-  dyn_n_l 100, the fine grid 4 (n - 1) + 1.
-
-  Cases:
-    1. Max error, max |K| and shift error equal those of legendre_kernel_error on the dense D(tau) of
-       d0_tau_colors with the same fine grid, to 1e-12; it works pair by pair, so its memory does not
-       grow with the square of the colour count.
-    2. Matrix blocks: the two-orbital Kanamori impurity (no boson in the ED, the retarded part is the
-       one-pole u(nu) of make_problem) in the one-block-per-spin layout, every (2, 2) block pair
-       entry scaled by 1 + 0.1 (2 i1 + i2) so the pairs differ; the same three numbers equal the
-       dense ones to 1e-12 (a dropped or swapped inner index would skip or double-count a pair).
-  """
-  params, ed, ref, problem, inputs = dimer
-  n_tb = 10001
-  dense = d0_tau_colors(block2gf=inputs.u_weiss_iw, gf_struct=problem.gf_struct, n_tau=n_tb)
-  fine = d0_tau_colors(block2gf=inputs.u_weiss_iw, gf_struct=problem.gf_struct, n_tau=4 * (n_tb - 1) + 1)
-  err_d, kmax_d, dkp0_d = legendre_kernel_error(D_tau=dense, beta=params.beta, n_l=100, D_fine=fine)
-  err_p, kmax_p, shift_p = kernel_error_from_block2gf(
-    block2gf=inputs.u_weiss_iw, gf_struct=problem.gf_struct, beta=params.beta, n_l=100, n_tau_bosonic=n_tb,
-    n_fine=4 * (n_tb - 1) + 1)
-  assert abs(err_p - err_d.max()) < 1e-12 and abs(kmax_p - kmax_d) < 1e-12 and abs(shift_p - np.abs(dkp0_d).max()) < 1e-12
-
-  kp = kanamori.KanamoriParams(g=0.0, n_boson=0)
-  k_iaft = kanamori.make_iaft(kp, wmax=20.0, eps=1e-10)
-  k_problem = kanamori.make_problem(kp, k_iaft, dlr_wmax=20.0, dlr_eps=1e-10, degenerate_blk=None,
-                                    gf_struct=kanamori.GF_STRUCT_BLOCKS)
-  k_inputs = problem_to_triqs(k_problem, h_int_kind="kanamori", screen_j=False, real_hamiltonian=True)
-  u_blocks = k_inputs.u_weiss_iw
-  for n1, _ in kanamori.GF_STRUCT_BLOCKS:
-    for n2, _ in kanamori.GF_STRUCT_BLOCKS:
-      for i1 in range(2):
-        for i2 in range(2):
-          u_blocks[n1, n2].data[:, i1, i2] *= 1.0 + 0.1 * (2 * i1 + i2)
-  dense = d0_tau_colors(block2gf=u_blocks, gf_struct=kanamori.GF_STRUCT_BLOCKS, n_tau=n_tb)
-  fine = d0_tau_colors(block2gf=u_blocks, gf_struct=kanamori.GF_STRUCT_BLOCKS, n_tau=4 * (n_tb - 1) + 1)
-  err_d, kmax_d, dkp0_d = legendre_kernel_error(D_tau=dense, beta=kp.beta, n_l=100, D_fine=fine)
-  err_p, kmax_p, shift_p = kernel_error_from_block2gf(
-    block2gf=u_blocks, gf_struct=kanamori.GF_STRUCT_BLOCKS, beta=kp.beta, n_l=100, n_tau_bosonic=n_tb,
-    n_fine=4 * (n_tb - 1) + 1)
-  assert abs(err_p - err_d.max()) < 1e-12 and abs(kmax_p - kmax_d) < 1e-12 and abs(shift_p - np.abs(dkp0_d).max()) < 1e-12
 
 
 def _dimer_g_tau(ed, params, gf_struct, n_iw, noise=0.0, seed=0):
@@ -199,7 +107,7 @@ def test_sigma_from_g_tau(dimer):
   i0 = int(np.argmin(np.where(ref["wn_f"] > 0, ref["wn_f"], np.inf)))
   k0 = (int(ref["wn_f"][i0]) - 1) // 2 + n_iw
   Sigma_iw, G_iw, G0_iw = sigma_from_g_tau(G_tau=G_tau, delta_iw=delta_iw, h0_blocks=h0_blocks, sigma_infty_blocks=sigma_inf_blocks,
-                                           gf_struct=gf_struct, n_iw=n_iw, degenerate_blk=[[0, 1]],
+                                           gf_struct=gf_struct, n_iw=n_iw, degenerate_blk=[[0, 1]], symmetrize_func=modest.symmetrize,
                                            tail_fit_params=None)
   assert abs(Sigma_iw["up_0"].data[k0, 0, 0] - sigma_inf[0] - ref["Sigma_dyn_iw"][i0, 0]) < 1e-5
   assert abs(G_iw["up_0"].data[k0, 0, 0] - ref["G_iw"][i0, 0]) < 1e-5
@@ -207,7 +115,7 @@ def test_sigma_from_g_tau(dimer):
 
   fit = {"fit_min_n": None, "fit_max_n": None, "fit_min_w": 2.5, "fit_max_w": 10.0, "fit_max_moment": 7}
   Sigma_fit, G_fit, G0_fit = sigma_from_g_tau(G_tau=G_tau, delta_iw=delta_iw, h0_blocks=h0_blocks, sigma_infty_blocks=sigma_inf_blocks,
-                                              gf_struct=gf_struct, n_iw=n_iw, degenerate_blk=[[0, 1]],
+                                              gf_struct=gf_struct, n_iw=n_iw, degenerate_blk=[[0, 1]], symmetrize_func=modest.symmetrize,
                                               tail_fit_params=fit)
   assert abs(Sigma_fit["up_0"].data[k0, 0, 0] - Sigma_iw["up_0"].data[k0, 0, 0]) < 1e-5
   dyson = 1.0 / (1.0 / G0_fit["up_0"].data[:, 0, 0] - Sigma_fit["up_0"].data[:, 0, 0])
@@ -221,10 +129,10 @@ def test_sigma_from_g_tau(dimer):
   m1 = ((sigma_exact[-1] - sigma_inf[0]) * iw[-1]).real          # first moment from the exact tail
   G_noisy = _dimer_g_tau(ed, params, gf_struct, n_iw, noise=1e-4, seed=0)
   Sigma_raw, _, _ = sigma_from_g_tau(G_tau=G_noisy, delta_iw=delta_iw, h0_blocks=h0_blocks, sigma_infty_blocks=sigma_inf_blocks,
-                                     gf_struct=gf_struct, n_iw=n_iw, degenerate_blk=[[0, 1]],
+                                     gf_struct=gf_struct, n_iw=n_iw, degenerate_blk=[[0, 1]], symmetrize_func=modest.symmetrize,
                                      tail_fit_params=None)
   Sigma_fitn, _, _ = sigma_from_g_tau(G_tau=G_noisy, delta_iw=delta_iw, h0_blocks=h0_blocks, sigma_infty_blocks=sigma_inf_blocks,
-                                      gf_struct=gf_struct, n_iw=n_iw, degenerate_blk=[[0, 1]],
+                                      gf_struct=gf_struct, n_iw=n_iw, degenerate_blk=[[0, 1]], symmetrize_func=modest.symmetrize,
                                       tail_fit_params=fit)
   top = slice(2 * n_iw - 20, 2 * n_iw)
   assert np.abs(Sigma_raw["up_0"].data[top, 0, 0] - sigma_exact[top]).max() > 1e-2
@@ -237,7 +145,7 @@ def test_sigma_from_g_tau(dimer):
   k_ref = k_ed.reference(k_iaft, n_bose=2)
   k_problem = kanamori.make_problem(kp, k_iaft, dlr_wmax=20.0, dlr_eps=1e-10, degenerate_blk=None,
                                     gf_struct=kanamori.GF_STRUCT_BLOCKS)
-  k_inputs = problem_to_triqs(k_problem, h_int_kind="kanamori", screen_j=False, real_hamiltonian=True)
+  k_inputs = problem_to_triqs(replace(k_problem, h_int="kanamori"))
   k_mesh = MeshImFreq(beta=kp.beta, statistic="Fermion", n_iw=n_iw)
   k_full = k_ed.green_matrix(n_uni)                                 # (2 n_iw, 4, 4) colour matrix
   k_names = [name for name, _ in kanamori.GF_STRUCT_BLOCKS]
@@ -299,37 +207,6 @@ def test_resolve_tail_fit_window():
                                              "fit_max_n": 50, "fit_max_moment": 7}, beta=20.0, n_iw=100)
 
 
-def test_resolve_meshes():
-  """resolve_meshes sizes the solver meshes from the DLR mesh and the tail-fit window, and keeps an
-  override except where the DLR range or the Fourier transform needs more.
-
-  Setup: beta 20, dlr_wmax 20, largest DLR index 100; closed forms.
-
-  Cases:
-    1. No override, fit_max_w 10 Ha: n_iw = max(140, int(0.5 (10 20/pi - 1)) + 1 = 32, 101) = 140,
-       n_tau = max(10001, 6 140 + 1) = 10001, n_tau_bosonic = max(100001, 2 20 20 + 1) = 100001.
-    2. fit_max_w 60 Ha dominates: n_iw = int(0.5 (60 20/pi - 1)) + 1 = 191; without a fit (None) the
-       DLR rule alone, 140.
-    3. Overrides: n_iw 50 is raised to the DLR range, 101; n_iw 300 is kept; n_tau 10 is raised to
-       6 n_iw + 1; n_tau_bosonic 2001 is kept; n_tau_bosonic_min 1001 lowers the floor to 1001;
-       n_iw 2000 raises n_tau to 12001 above the floor.
-  """
-  n_iw, n_tau, n_tb = resolve_meshes(beta=20.0, dlr_wmax=20.0, max_dlr_index=100, fit_max_w=10.0)
-  assert (n_iw, n_tau, n_tb) == (140, 10001, 100001)
-  n_iw, _, _ = resolve_meshes(beta=20.0, dlr_wmax=20.0, max_dlr_index=100, fit_max_w=60.0)
-  assert n_iw == int(0.5 * (60.0 * 20.0 / np.pi - 1.0)) + 1 == 191
-  n_iw, _, _ = resolve_meshes(beta=20.0, dlr_wmax=20.0, max_dlr_index=100, fit_max_w=None)
-  assert n_iw == 140
-  n_iw, n_tau, n_tb = resolve_meshes(beta=20.0, dlr_wmax=20.0, max_dlr_index=100, fit_max_w=10.0, n_iw=50,
-                                     n_tau=10, n_tau_bosonic=2001)
-  assert (n_iw, n_tau, n_tb) == (101, 6 * 101 + 1, 2001)
-  n_iw, _, n_tb = resolve_meshes(beta=20.0, dlr_wmax=20.0, max_dlr_index=100, fit_max_w=10.0, n_iw=300,
-                                 n_tau_bosonic_min=1001)
-  assert (n_iw, n_tb) == (300, 1001)
-  _, n_tau, _ = resolve_meshes(beta=20.0, dlr_wmax=20.0, max_dlr_index=100, fit_max_w=10.0, n_iw=2000)
-  assert n_tau == 12001
-
-
 def test_g_iw_from_g_tau():
   """g_iw_from_g_tau recovers G(iw) of a matrix block from G(tau) over the whole uniform mesh.
 
@@ -361,7 +238,7 @@ def test_g_iw_from_g_tau():
   back = g_iw_from_g_tau(G_tau=G_tau, gf_struct=kanamori.GF_STRUCT_BLOCKS, n_iw=n_iw, degenerate_blk=None)
   for name in names:
     assert np.abs(back[name].data - exact[name]).max() < 1e-4
-  averaged = g_iw_from_g_tau(G_tau=G_tau, gf_struct=kanamori.GF_STRUCT_BLOCKS, n_iw=n_iw, degenerate_blk=[[0, 1]])
+  averaged = g_iw_from_g_tau(G_tau=G_tau, gf_struct=kanamori.GF_STRUCT_BLOCKS, n_iw=n_iw, degenerate_blk=[[0, 1]], symmetrize_func=modest.symmetrize)
   assert np.abs(averaged["up_0"].data - averaged["down_0"].data).max() < 1e-12
 
 
@@ -386,7 +263,7 @@ def test_density_matrix_sector_mask():
     iaft = kanamori.make_iaft(kp, wmax=20.0, eps=1e-10)
     problem = kanamori.make_problem(kp, iaft, dlr_wmax=20.0, dlr_eps=1e-10, degenerate_blk=None,
                                     gf_struct=kanamori.GF_STRUCT_BLOCKS)
-    inputs = problem_to_triqs(problem, h_int_kind="kanamori", screen_j=False, real_hamiltonian=True)
+    inputs = problem_to_triqs(replace(problem, h_int="kanamori"))
     h_loc_diag = AtomDiag(inputs.h_int + inputs.h0_op, fops)
     mask = density_matrix_sector_mask(h_loc_diag=h_loc_diag, gf_struct=kanamori.GF_STRUCT_BLOCKS)
     assert len(mask) == 2
@@ -485,28 +362,222 @@ def test_chi_from_q_tau():
       assert np.allclose(chi_blk[:, i1, i2], exact * (1.0 + 0.1 * (2 * i1 + i2)), atol=1e-4)
 
 
-def test_fill_d0_tau():
-  """fill_d0_tau writes the colour matrix D(tau) into the solver's Block2Gf block pair by block pair,
-  with the colour offsets of gf_struct.
+_GF1 = [("up_0", 1), ("down_0", 1)]                                  # one orbital, size-1 blocks
+_GF2 = [("up_0", 1), ("up_1", 1), ("down_0", 1), ("down_1", 1)]     # two orbitals, size-1 blocks
+_GF2B = [("up", 2), ("down", 2)]                                     # two orbitals, size-2 blocks
 
-  Setup: gf_struct [("up_0", 2), ("down_0", 1)] (three colours, blocks of different sizes), a bosonic
-  tau mesh of 11 points, d_tau[t, c1, c2] = t + 10 c1 + 100 c2 (every entry distinct).
+
+def test_build_color_tables():
+  """build_color_tables numbers the colours in gf_struct order, the spin by the block name, the
+  orbital per spin.
+
+  Setup: _GF2 (colours 0..3 = up_0, up_1, down_0, down_1) and _GF2B (two size-2 blocks).
 
   Cases:
-    1. After the fill, block pair (b1, b2) entry [i1, i2] equals d_tau[:, offset(b1) + i1,
-       offset(b2) + i2] for every pair and entry (exact).
+    1. _GF2: block [0,1,2,3], index in block [0,0,0,0], spin [0,0,1,1], orbital [0,1,0,1].
+    2. _GF2B: block [0,0,1,1], index in block [0,1,0,1], spin [0,0,1,1], orbital [0,1,0,1].
   """
-  gf_struct = [("up_0", 2), ("down_0", 1)]
-  names = [name for name, _ in gf_struct]
-  mesh = MeshImTime(beta=20.0, statistic="Boson", n_tau=11)
-  blocks = [[Gf(mesh=mesh, target_shape=(d1, d2)) for _, d2 in gf_struct] for _, d1 in gf_struct]
-  D0_tau = Block2Gf(names, names, blocks)
-  t = np.arange(11)[:, None, None]
-  d_tau = t + 10 * np.arange(3)[None, :, None] + 100 * np.arange(3)[None, None, :]
-  fill_d0_tau(D0_tau=D0_tau, d_tau=d_tau.astype(float), gf_struct=gf_struct)
-  offs = [0, 2]
-  for b1, (n1, d1) in enumerate(gf_struct):
-    for b2, (n2, d2) in enumerate(gf_struct):
-      for i1 in range(d1):
-        for i2 in range(d2):
-          assert np.array_equal(D0_tau[n1, n2].data[:, i1, i2].real, d_tau[:, offs[b1] + i1, offs[b2] + i2])
+  block, index_in_block, spin, orbital = mt.build_color_tables(gf_struct=_GF2)
+  assert block.tolist() == [0, 1, 2, 3] and index_in_block.tolist() == [0, 0, 0, 0]
+  assert spin.tolist() == [0, 0, 1, 1] and orbital.tolist() == [0, 1, 0, 1]
+  block, index_in_block, spin, orbital = mt.build_color_tables(gf_struct=_GF2B)
+  assert block.tolist() == [0, 0, 1, 1] and index_in_block.tolist() == [0, 1, 0, 1]
+  assert spin.tolist() == [0, 0, 1, 1] and orbital.tolist() == [0, 1, 0, 1]
+
+
+def test_symmetrize_color_matrix():
+  """_symmetrize_color_matrix mixes only the colour pairs of one class (same spin?, same orbital?,
+  same block?, indices in the blocks) inside a group of degenerate blocks.
+
+  Setup: _GF2B (size-2 blocks, so index in block, orbital and block are three different things),
+  M[c1, c2] = 4 c1 + c2.
+
+  Cases:
+    1. One group of both blocks: every class has two pairs, (c1, c2) and its spin partner
+       (c1 + 2, c2 + 2) modulo 4: the diagonals [0,0]/[2,2] and [1,1]/[3,3] are averaged
+       separately (different indices), [0,1] with [2,3], [0,2] with [2,0] (opposite spins, same
+       orbital), [0,3] with [2,1]; pairs of different classes keep different values.
+    2. No group: the matrix is returned unchanged, as a copy.
+  """
+  block, index_in_block, spin, orbital = mt.build_color_tables(gf_struct=_GF2B)
+  M = np.arange(16, dtype=float).reshape(4, 4)
+  avg = mt._symmetrize_color_matrix(M=M, degenerate_blk=[[0, 1]], block=block, index_in_block=index_in_block,
+                                    spin=spin, orbital=orbital)
+  for (c1, c2), (d1, d2) in (((0, 0), (2, 2)), ((1, 1), (3, 3)), ((0, 1), (2, 3)), ((1, 0), (3, 2)),
+                             ((0, 2), (2, 0)), ((1, 3), (3, 1)), ((0, 3), (2, 1)), ((1, 2), (3, 0))):
+    assert avg[c1, c2] == avg[d1, d2] == np.mean([M[c1, c2], M[d1, d2]])
+  assert avg[0, 0] != avg[1, 1] and avg[0, 1] != avg[1, 0] and avg[0, 2] != avg[0, 3]
+  same = mt._symmetrize_color_matrix(M=M, degenerate_blk=None, block=block, index_in_block=index_in_block,
+                                     spin=spin, orbital=orbital)
+  assert np.array_equal(same, M) and same is not M
+
+
+def test_pi_w_from_chi():
+  """pi_w_from_chi gives Pi = chi (U chi - 1)^-1 and W = U - U chi U - V over the orbitals, with
+  U = V + D(nu) between opposite spins, from the spin-summed, symmetrized connected correlator.
+
+  Setup: colour matrices V of the n_c n_c' coefficients written by hand, D(nu) constant in nu on
+  three bosonic points.
+
+  Cases:
+    1. One orbital (_GF1, V = 2 between up and down, D = -0.4), chi = c = 0.1 on all four colour
+       pairs: Chi = 4c, U = 1.6, Pi = 4c/(1.6 4c - 1), W = 1.6 - 1.6 4c 1.6 - 2 at every nu.
+       Scalar algebra only.
+    2. Two orbitals (_GF2, V = 2 on the same orbital, 1.5 on every other pair, D = -0.4):
+       chi[c1, c2] = A[orb c1, orb c2]/4 + 0.02 (c1 - c2) with A = [[0.1, 0.03], [0.03, 0.08]]; the
+       antisymmetric part is removed by the symmetrization, so Chi = A, and Pi, W follow the
+       2 x 2 closed forms with U = 1.5 + D off the diagonal and 2 + D on it (solved with
+       np.linalg.solve here). Pins the product order and the symmetrization, which a scalar cannot.
+    3. Case 2 with degenerate_blk [[0, 1, 2, 3]] (every colour equivalent): Chi becomes the class
+       average, diagonal (A00 + A11)/2 and off-diagonal A01, before the Dyson step.
+    4. Case 2 with a D that differs between the same-spin and the opposite-spin pairs (-0.4
+       opposite, +0.9 same): the result is that of case 2, since only the opposite-spin
+       interaction enters the density channel.
+  """
+  V1 = np.array([[0.0, 2.0], [2.0, 0.0]])
+  c = 0.1
+  Pi, W, Chi = mt.pi_w_from_chi(chi=np.full((3, 2, 2), c), V=V1, D=np.full((3, 2, 2), -0.4), gf_struct=_GF1,
+                                degenerate_blk=None)
+  chi_dd, u_full = 4 * c, 2.0 - 0.4
+  assert np.allclose(Chi[:, 0, 0], chi_dd)
+  assert np.allclose(Pi[:, 0, 0], chi_dd / (u_full * chi_dd - 1.0))
+  assert np.allclose(W[:, 0, 0], u_full - u_full * chi_dd * u_full - 2.0)
+
+  U, Up, d = 2.0, 1.5, -0.4
+  orbital = np.array([0, 1, 0, 1])
+  V2 = np.where(orbital[:, None] == orbital[None, :], U, Up) * (1.0 - np.eye(4))
+  A = np.array([[0.1, 0.03], [0.03, 0.08]])
+  chi = np.zeros((3, 4, 4))
+  for c1 in range(4):
+    for c2 in range(4):
+      chi[:, c1, c2] = A[orbital[c1], orbital[c2]] / 4 + 0.02 * (c1 - c2)
+  Pi, W, Chi = mt.pi_w_from_chi(chi=chi, V=V2, D=np.full((3, 4, 4), d), gf_struct=_GF2, degenerate_blk=None)
+  V_dd = np.array([[U, Up], [Up, U]])
+  U_dd = V_dd + d
+  Pi_exact = np.linalg.solve((U_dd @ A - np.eye(2)).T, A.T).T                      # A (U A - 1)^-1
+  W_exact = U_dd - U_dd @ A @ U_dd - V_dd
+  for w in range(3):
+    assert np.allclose(Chi[w], A) and np.allclose(Pi[w], Pi_exact) and np.allclose(W[w], W_exact)
+
+  Pi3, _, Chi3 = mt.pi_w_from_chi(chi=chi, V=V2, D=np.full((3, 4, 4), d), gf_struct=_GF2,
+                                  degenerate_blk=[[0, 1, 2, 3]])
+  A_avg = np.array([[0.09, 0.03], [0.03, 0.09]])
+  assert np.allclose(Chi3[0], A_avg)
+  assert np.allclose(Pi3[0], np.linalg.solve((U_dd @ A_avg - np.eye(2)).T, A_avg.T).T)
+
+  spin = np.array([0, 0, 1, 1])
+  D_spin = np.where(spin[:, None] == spin[None, :], 0.9, d)[None].repeat(3, axis=0)
+  Pi4, W4, _ = mt.pi_w_from_chi(chi=chi, V=V2, D=D_spin, gf_struct=_GF2, degenerate_blk=None)
+  assert np.allclose(Pi4[0], Pi_exact) and np.allclose(W4[0], W_exact)
+
+
+def test_density_density_matrix():
+  """_density_density_matrix extracts the coefficients of the n_c1 n_c2 terms of h_int as a
+  symmetric colour matrix and leaves the other terms out.
+
+  Setup: _GF2B; h_int = 2 n_up0 n_dn0 + 1.5 n_up0 n_up1 - 0.7 n_up1 n_dn1 plus a spin-flip term
+  cdag_up0 cdag_dn1 c_dn0 c_up1 (not density-density).
+
+  Cases:
+    1. V[0, 2] = V[2, 0] = 2, V[0, 1] = V[1, 0] = 1.5, V[1, 3] = V[3, 1] = -0.7, every other
+       entry 0: each coefficient once in each of the two symmetric entries, with its sign, and
+       nothing from the spin-flip term.
+  """
+  h_int = (2.0 * n("up", 0) * n("down", 0) + 1.5 * n("up", 0) * n("up", 1) - 0.7 * n("up", 1) * n("down", 1)
+           + 0.3 * c_dag("up", 0) * c_dag("down", 1) * c("down", 0) * c("up", 1))
+  V = mt._density_density_matrix(h_int=h_int, gf_struct=_GF2B)
+  expected = np.zeros((4, 4))
+  expected[0, 2] = expected[2, 0] = 2.0
+  expected[0, 1] = expected[1, 0] = 1.5
+  expected[1, 3] = expected[3, 1] = -0.7
+  assert np.allclose(V, expected)
+
+
+def test_sigma_hartree_fock():
+  """sigma_hartree_fock is the Hartree-Fock decoupling of h_int with the block density matrices,
+  rho[a, b] = <cdag_b c_a>, plus the static Hartree field of D0 on the diagonal.
+
+  Setup: closed forms. D0 is a Block2Gf on the bosonic DLR mesh (beta 10, w_max 10) with one pole,
+  D0_c1c2(i nu) = d[c1, c2] / (1 + nu^2), so that D0(0) = d, a different value for every ordered
+  pair of colours.
+
+  Cases:
+    1. Cross-block term U n_up n_dn (U = 2) on _GF1 with rho_up = 0.3, rho_dn = 0.7, no D0:
+       U n of the other spin, i.e. 1.4 for up and 0.6 for down. Only the Hartree terms are live:
+       the Fock contractions vanish across blocks.
+    2. Case 1 with d = [[-0.4, 0.1], [0.25, -0.3]]: the field sum_c2 d[c1, c2] n_c2 is added,
+       -0.4 0.3 + 0.1 0.7 for up and 0.25 0.3 - 0.3 0.7 for down, to 1e-6 (the DLR evaluation of
+       D0 at nu = 0). The asymmetric d pins the index order.
+    3. Intra-block term U' n_0 n_1 (U' = 1.5) in the size-2 "up" block of _GF2B with an
+       asymmetric rho_up = [[0.3, 0.1], [0.2, 0.4]], no D0: Hartree U' rho[1,1] and U' rho[0,0]
+       on the diagonal, Fock -U' rho[0,1] at [0,1] and -U' rho[1,0] at [1,0]; the "down" block is
+       zero. Pins the Fock sign and the transposition convention of rho.
+    4. A term that is not of the form cdag cdag c c raises ValueError.
+  """
+  h_int = 2.0 * n("up_0", 0) * n("down_0", 0)
+  rho = [np.array([[0.3]], dtype=complex), np.array([[0.7]], dtype=complex)]
+  sigma = mt.sigma_hartree_fock(rho=rho, h_int=h_int, gf_struct=_GF1, D0_iw=None)
+  assert np.allclose(sigma[0], [[1.4]]) and np.allclose(sigma[1], [[0.6]])
+
+  beta = 10.0
+  mesh_b = MeshDLRImFreq(beta=beta, statistic="Boson", w_max=10.0, eps=1e-10, symmetrize=True)
+  nu = np.array([2 * iw.index * np.pi / beta for iw in mesh_b])
+  d = np.array([[-0.4, 0.1], [0.25, -0.3]])
+  names = [name for name, _ in _GF1]
+  D0_iw = Block2Gf(names, names, [[Gf(mesh=mesh_b, target_shape=(1, 1)) for _ in names] for _ in names])
+  for c1, name1 in enumerate(names):
+    for c2, name2 in enumerate(names):
+      D0_iw[name1, name2].data[:, 0, 0] = d[c1, c2] / (1.0 + nu**2)
+  sigma = mt.sigma_hartree_fock(rho=rho, h_int=h_int, gf_struct=_GF1, D0_iw=D0_iw)
+  assert abs(sigma[0][0, 0] - (1.4 - 0.4 * 0.3 + 0.1 * 0.7)) < 1e-6
+  assert abs(sigma[1][0, 0] - (0.6 + 0.25 * 0.3 - 0.3 * 0.7)) < 1e-6
+
+  up = 1.5 * n("up", 0) * n("up", 1)
+  rho2 = [np.array([[0.3, 0.1], [0.2, 0.4]], dtype=complex), np.zeros((2, 2), dtype=complex)]
+  sigma2 = mt.sigma_hartree_fock(rho=rho2, h_int=up, gf_struct=_GF2B, D0_iw=None)
+  assert np.allclose(sigma2[0], 1.5 * np.array([[0.4, -0.1], [-0.2, 0.3]]))
+  assert np.allclose(sigma2[1], 0.0)
+
+  with pytest.raises(ValueError, match="cdag cdag c c"):
+    mt.sigma_hartree_fock(rho=rho, h_int=n("up_0", 0), gf_struct=_GF1, D0_iw=None)
+
+
+def test_connected_by_plateau():
+  """connected_by_plateau subtracts the mean over the middle half of tau.
+
+  Setup: a tau array of 8 points whose middle half is the constant 0.21 and whose ends are 0.5.
+
+  Cases:
+    1. The plateau is 0.21; the connected part is 0.29 at the ends and 0 in the middle.
+  """
+  q = np.full((8, 1, 1), 0.5)
+  q[2:6] = 0.21
+  conn, plateau = mt.connected_by_plateau(Q_tau=q, beta=10.0)
+  assert np.allclose(plateau, 0.21) and np.allclose(conn[0], 0.29) and np.allclose(conn[3], 0.0)
+
+
+def test_fit_tau_correlator():
+  """fit_tau_correlator limits the DLR cutoff to what the tau grid resolves, w_max = min(dlr_wmax,
+  pi / (4 dtau)), and returns the fit of the correlator at that cutoff.
+
+  Setup: beta 20, a single-pole bosonic correlator a cosh(w (tau - beta/2)) / sinh(w beta / 2) with
+  a = 0.1, w = 2 (transform 2 a w / (w^2 + nu^2)), on 201 uniform points (dtau = 0.1, cap 7.85).
+
+  Cases:
+    1. dlr_wmax 20: the cap binds, the returned w_max is pi / (4 dtau), and the fit still
+       reproduces the pole at nu = 0 and nu = 2 pi / beta to 1e-6 (w = 2 is well inside the cap).
+    2. dlr_wmax 5: below the cap, the returned w_max is dlr_wmax.
+  """
+  beta, a, w = 20.0, 0.1, 2.0
+  mesh = MeshImTime(beta=beta, statistic="Boson", n_tau=201)
+  tau = np.array([float(t) for t in mesh])
+  q = Gf(mesh=mesh, target_shape=(1, 1))
+  q.data[:, 0, 0] = a * np.cosh(w * (tau - beta / 2)) / np.sinh(w * beta / 2)
+  dtau = beta / 200
+  q_dlr, w_max = mt.fit_tau_correlator(g_tau=q, dlr_wmax=20.0, dlr_eps=1e-10)
+  assert w_max == np.pi / (4 * dtau)
+  got = mt._at_matsubara(g_dlr=q_dlr, indices=np.array([0, 1]), beta=beta, statistic="Boson")[:, 0, 0].real
+  nu = 2 * np.pi * np.array([0, 1]) / beta
+  assert np.allclose(got, 2 * a * w / (w**2 + nu**2), atol=1e-6)
+  _, w_max5 = mt.fit_tau_correlator(g_tau=q, dlr_wmax=5.0, dlr_eps=1e-10)
+  assert w_max5 == 5.0

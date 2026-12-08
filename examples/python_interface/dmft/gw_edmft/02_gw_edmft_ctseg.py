@@ -67,16 +67,15 @@ gw_edmft_params = {
                 "n_cycles": 2000000,           # total over all MPI ranks
                 "n_warmup_cycles": 6000,
                 "length_cycle": 60,
-                "measure_pert_order": True,
                 # tail fit of the self-energy. The window is problem-dependent. 
                 "perform_tail_fit": True,
                 "fit_max_moment": 12,
                 "fit_min_w": 1.8,              # Ha
                 "fit_max_w": 4.5,              # Ha
-                # the occupations-only solves of the chemical-potential search: as production
-                # except these overrides (n_cycles defaults to 5 % of the production total)
-                "mu_search": {"n_cycles": 100000},
             },
+            # the occupations-only solves of the chemical-potential search: as production
+            # except these overrides (n_cycles defaults to 5 % of the production total)
+            "solver_chemical_potential": {"n_cycles": 100000},
         }],
     },
 }

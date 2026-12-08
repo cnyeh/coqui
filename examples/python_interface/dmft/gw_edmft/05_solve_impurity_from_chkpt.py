@@ -41,9 +41,9 @@ params = {
         "impurity": [{
             "degenerate_blk": [[0, 1, 2, 3, 4, 5]],
             "chemical_potential": {"tolerance": 0.1},   # search tolerance, in electrons
+            "h_int": "density",
             "solver": {
                 "type": "cthyb",
-                "h_int": "density",
                 "n_cycles": 100000,            # total over all MPI ranks
                 "n_warmup_cycles": 500,
                 "length_cycle": 2000,
@@ -51,8 +51,9 @@ params = {
                 "fit_max_moment": 7,
                 "fit_min_w": 1.8,              # Ha
                 "fit_max_w": 4.5,              # Ha
-                "mu_search": {"n_cycles": 5000},
             },
+            # solver parameters of the chemical-potential search, where they differ from "solver"
+            "solver_chemical_potential": {"n_cycles": 5000},
         }],
     },
 }

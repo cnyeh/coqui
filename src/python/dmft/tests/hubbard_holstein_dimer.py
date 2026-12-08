@@ -192,10 +192,9 @@ def make_problem(params, iaft, *, dlr_wmax, dlr_eps, degenerate_blk=((0, 1),)):
   delta[:, 0, 0, 0] = delta[:, 1, 0, 0] = ref["delta_iw"]
   occ = ref["occupations"]
   return ImpurityProblem(
-    gf_struct=GF_STRUCT, beta=params.beta, iaft=iaft, dlr_wmax=dlr_wmax, dlr_eps=dlr_eps,
+    gf_struct=GF_STRUCT, iaft=iaft, dlr_wmax=dlr_wmax, dlr_eps=dlr_eps,
     h0_sab=np.full((2, 1, 1), params.eps, dtype=complex), delta_wsab=delta,
     v_abcd=np.full((1, 1, 1, 1), params.U, dtype=complex),
     u_weiss_wabcd=ref["u_iw"].reshape(nw_b, 1, 1, 1, 1).astype(complex),
     target_density=float(occ.sum()),
-    occupations_sab=np.array([[[occ[0]]], [[occ[1]]]]),
     degenerate_blk=[np.array(group) for group in degenerate_blk] if degenerate_blk else None)

@@ -39,8 +39,10 @@ if not hasattr(triqs_ctseg, "ConfigDataT"):
 
 from triqs.utility import mpi
 from h5 import HDFArchive
-from coqui.dmft.ctseg import seed_for_rank, ctseg_solver, config_reuse
-from coqui.dmft.ctseg import save_to_chkpt, load_from_chkpt, read_initial_config
+from coqui.dmft.qmc_postproc import seed_for_rank
+from coqui.dmft.ctseg import ctseg_adapter, config_reuse
+from coqui.dmft.tests.hubbard_holstein_dimer import DimerParams, make_iaft, make_problem
+from coqui.dmft.ctseg.config_reuse import save_to_chkpt, load_from_chkpt, read_initial_config
 
 _GF_STRUCT = [('up_0', 1), ('up_1', 1), ('down_0', 1), ('down_1', 1)]
 
@@ -82,9 +84,8 @@ def test_read_initial_config(monkeypatch):
     """
     monkeypatch.setattr(config_reuse, 'load_from_chkpt',
                         lambda dmft_chkpt, iteration, impurity_index: _fake_config())
-    config, source_iter = read_initial_config(chkpt=dict(_CHKPT, iteration=0), reuse_config=True,
-                                              beta=10.0, gf_struct=_GF_STRUCT,
-                                              label="test", log_level=1)
+    config, source_iter = read_initial_config(chkpt=dict(_CHKPT, iteration=0), beta=10.0,
+                                              gf_struct=_GF_STRUCT, log_level=1)
     assert (config, source_iter) == (None, -1)
     incompatible = [
         _fake_config(beta=12.0),                                        # other beta
@@ -96,9 +97,8 @@ def test_read_initial_config(monkeypatch):
     for cfg in incompatible:
         monkeypatch.setattr(config_reuse, 'load_from_chkpt',
                             lambda dmft_chkpt, iteration, impurity_index, cfg=cfg: cfg)
-        config, source_iter = read_initial_config(chkpt=_CHKPT, reuse_config=True,
-                                                  beta=10.0, gf_struct=_GF_STRUCT,
-                                                  label="test", log_level=1)
+        config, source_iter = read_initial_config(chkpt=_CHKPT, beta=10.0, gf_struct=_GF_STRUCT,
+                                                  log_level=1)
         assert (config, source_iter) == (None, -1)
 
 
@@ -146,75 +146,82 @@ def _same_configuration(a, b):
 
 # ---------- solve functions, with real CT-SEG solves and a real checkpoint ----------
 
-def _chkpt_holding_iteration_4(tmp_path):
-    """Create a checkpoint holding a configuration for iteration 4, impurity 0,
-    and return the checkpoint information dictionary"""
+_DIMER_SOLVER = dict(n_cycles=2000, length_cycle=50, n_warmup_cycles=500, n_tau=20001, random_seed=11,
+                     restart_n_warmup_cycles=5)
+
+
+def _dimer_problem():
+    """The Hubbard-Holstein dimer as an ImpurityProblem, with degenerate spin blocks."""
+    params = DimerParams()
+    return make_problem(params, make_iaft(params), dlr_wmax=20.0, dlr_eps=1e-10, degenerate_blk=((0, 1),))
+
+
+def _chkpt_holding_iteration_4(tmp_path, problem):
+    """Create a checkpoint holding the configuration of a production solve as iteration 4,
+    impurity 0, and return the checkpoint dictionary of iteration 5."""
     h5 = _shared_path(tmp_path=tmp_path, name="solve.h5")
-    save_to_chkpt(dmft_chkpt=h5, iteration=4, impurity_index=0, final_config=_cold_config())
+    ctseg_adapter.solve(problem, dict(_DIMER_SOLVER, reuse_config=True),
+                        chkpt={"h5": h5, "impurity": 0, "iteration": 4, "save": True}, solver_output=None)
     return {"h5": h5, "impurity": 0, "iteration": 5, "save": True}
 
 
 def test_density_solve_restarts_and_never_saves(tmp_path):
-    """
-    Runs solve_density_dynamic_u_dlr_mesh at iteration 5 with a configuration stored from
-    iteration 4.
+    """An occupations-only solve starts from the stored configuration and stores none.
 
-    CT-SEG should restart from iteration 4. Since this is a occupations-only solve, it should
-    not save the resulting configuration.
+    Setup: the Hubbard-Holstein dimer; a checkpoint holding the configuration of a production
+    solve as iteration 4.
+
+    Cases:
+      1. solve_occupations at iteration 5 with reuse_config: restarted_from_config is True with
+         config_source_iter 4, and nothing is stored as iteration 5, although chkpt["save"] is
+         True.
     """
-    chkpt = _chkpt_holding_iteration_4(tmp_path)
-    p = _toy_problem()
-    res = ctseg_solver._solve_density_dynamic_u_dlr_mesh(
-        Delta_iw=p['delta'], h_loc0=p['h0'], D0_iw=p['D0'], h_int=p['h_int'], chkpt=chkpt, **_SOLVE,
-        n_warmup_cycles=500, reuse_config=True, restart_n_warmup_cycles=5)
-    assert res['restarted_from_config'] is True and res['config_source_iter'] == 4
+    problem = _dimer_problem()
+    chkpt = _chkpt_holding_iteration_4(tmp_path, problem)
+    result = ctseg_adapter.solve_occupations(problem, dict(_DIMER_SOLVER, reuse_config=True), {},
+                                             chkpt=chkpt, solver_output=None)
+    assert result.diagnostics['restarted_from_config'] is True
+    assert result.diagnostics['config_source_iter'] == 4
     assert load_from_chkpt(dmft_chkpt=chkpt['h5'], iteration=5, impurity_index=0) is None
 
 
 def test_production_solve_save_conditions(tmp_path):
-    """
-    Runs solve_dynamic_dlr_mesh at iteration 5, with a configuration stored as iteration 4,
-    for different combinations of reuse_config, chkpt and chkpt["save"]:
+    """A production solve restarts and stores its configuration according to reuse_config, the
+    checkpoint and chkpt["save"].
 
-    (1) chkpt["save"] False, as in solve_impurities_from_chkpt(save_results=False): restarts,
-        saves nothing;
-    (2) reuse_config off: starts cold, saves nothing;
-    (3) no checkpoint: starts cold;
-    (4) reuse_config on, chkpt["save"] True: restarts from iteration 4 and saves its final
-        configuration, which differs from iteration 4's, as iteration 5.
-    Case (4) runs last because cases (1) and (2) check that nothing is stored as iteration 5.
-    """
-    chkpt = _chkpt_holding_iteration_4(tmp_path)
-    p = _toy_problem()
-    params = dict(_SOLVE, n_warmup_cycles=500, restart_n_warmup_cycles=5)
+    Setup: the Hubbard-Holstein dimer; a checkpoint holding the configuration of a production
+    solve as iteration 4; solves at iteration 5.
 
-    res = ctseg_solver._solve_dynamic_dlr_mesh(
-        Delta_iw=p['delta'], h_loc0=p['h0'], D0_iw=p['D0'], h_int=p['h_int'],
-        chkpt=dict(chkpt, save=False), reuse_config=True, **params)
-    assert res['restarted_from_config'] is True
+    Cases (case 4 runs last: cases 1 and 2 check that nothing is stored as iteration 5):
+      1. chkpt["save"] False, as in solve_impurities_from_chkpt(save_results=False): restarts,
+         stores nothing.
+      2. reuse_config off: starts cold, stores nothing.
+      3. No checkpoint: starts cold.
+      4. reuse_config on, chkpt["save"] True: restarts from iteration 4 and stores its final
+         configuration, which differs from iteration 4's, as iteration 5.
+    """
+    problem = _dimer_problem()
+    chkpt = _chkpt_holding_iteration_4(tmp_path, problem)
+    reuse, cold = dict(_DIMER_SOLVER, reuse_config=True), dict(_DIMER_SOLVER, reuse_config=False)
+
+    result = ctseg_adapter.solve(problem, reuse, chkpt=dict(chkpt, save=False), solver_output=None)
+    assert result.diagnostics['restarted_from_config'] is True
     assert load_from_chkpt(dmft_chkpt=chkpt['h5'], iteration=5, impurity_index=0) is None
 
-    res = ctseg_solver._solve_dynamic_dlr_mesh(
-        Delta_iw=p['delta'], h_loc0=p['h0'], D0_iw=p['D0'], h_int=p['h_int'],
-        chkpt=chkpt, reuse_config=False, **params)
-    assert res['restarted_from_config'] is False
+    result = ctseg_adapter.solve(problem, cold, chkpt=chkpt, solver_output=None)
+    assert result.diagnostics['restarted_from_config'] is False
     assert load_from_chkpt(dmft_chkpt=chkpt['h5'], iteration=5, impurity_index=0) is None
 
-    res = ctseg_solver._solve_dynamic_dlr_mesh(
-        Delta_iw=p['delta'], h_loc0=p['h0'], D0_iw=p['D0'], h_int=p['h_int'],
-        chkpt=None, reuse_config=True, **params)
-    assert res['restarted_from_config'] is False
+    result = ctseg_adapter.solve(problem, reuse, chkpt=None, solver_output=None)
+    assert result.diagnostics['restarted_from_config'] is False
 
-    res = ctseg_solver._solve_dynamic_dlr_mesh(
-        Delta_iw=p['delta'], h_loc0=p['h0'], D0_iw=p['D0'], h_int=p['h_int'],
-        chkpt=chkpt, reuse_config=True, **params)
-    assert res['restarted_from_config'] is True and res['config_source_iter'] == 4
+    result = ctseg_adapter.solve(problem, reuse, chkpt=chkpt, solver_output=None)
+    assert result.diagnostics['restarted_from_config'] is True
+    assert result.diagnostics['config_source_iter'] == 4
     saved = load_from_chkpt(dmft_chkpt=chkpt['h5'], iteration=5, impurity_index=0)
     previous = load_from_chkpt(dmft_chkpt=chkpt['h5'], iteration=4, impurity_index=0)
     assert saved is not None and not _same_configuration(saved, previous)
 
-
-# ---------- checkpoint ----------
 
 def test_chkpt_round_trip(tmp_path):
     """A real ct-seg configuration survives save_to_chkpt / load_from_chkpt through real HDF5.

@@ -1,9 +1,11 @@
 """
-CT-HYB backend with a non-density-density interaction (coqui.dmft.cthyb.CthybSolver, h_int
+CT-HYB backend with a non-density-density interaction (coqui.dmft.cthyb.cthyb_adapter, h_int
 "kanamori" and "full"), checked against the exactly solvable two-orbital Kanamori–Holstein impurity.
 Serial: python -m pytest <this file> -v     (from outside the repository)
 MPI:    mpirun -n 2 python -m pytest <this file> -v
 """
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
@@ -12,7 +14,7 @@ pytest.importorskip("triqs_cthyb", reason="triqs_cthyb is required for this back
 pytest.importorskip("coqui._lib.iaft_module", reason="the DLR IAFT binding is required")
 
 from triqs.utility import mpi
-from coqui.dmft.cthyb import CthybSolver
+from coqui.dmft.cthyb import cthyb_adapter
 from coqui.dmft.tests.kanamori_holstein_dimer import (KanamoriParams, KanamoriED, make_iaft, make_problem,
                                                       hartree_fock_sigma_infty, kanamori_tensor)
 
@@ -66,12 +68,11 @@ def _compare(result, ref, i0, tol):
 
 
 def test_cthyb_kanamori(kanamori):
-  """CthybSolver.solve with a Kanamori interaction, given as the full tensor, reproduces the exact
+  """cthyb_adapter.solve with a Kanamori interaction, given as the full tensor, reproduces the exact
   two-orbital solution; the density-density operator on the same tensor does not.
 
   Setup: the two-orbital Kanamori–Holstein impurity (beta 20, U 2, U' 0.6, J 0.7, V 1, ~2.7
-  electrons, one retarded pole), degenerate_blk [[0, 1, 2, 3]], the budget _SOLVER; CthybSolver
-  instances for comm_size = the MPI size.
+  electrons, one retarded pole), degenerate_blk [[0, 1, 2, 3]], the budget _SOLVER.
 
   Cases (2 and 3 reuse the reference of 1; 4 uses the result of 1):
     1. h_int "kanamori": validate(problem); density, |G(iw0)|, Sigma_dyn(iw0) and Sigma_infty of
@@ -94,24 +95,24 @@ def test_cthyb_kanamori(kanamori):
   """
   params, iaft, ref, problem = kanamori
   i0 = _i0(ref["wn_f"])
-  result = CthybSolver(dict(_SOLVER, h_int="kanamori"), comm_size=mpi.size).solve(
-    problem, occupations_only=False, chkpt=None)
+  result = cthyb_adapter.solve(
+    replace(problem, h_int="kanamori"), dict(_SOLVER), chkpt=None)
   result.validate(problem)
   _compare(result, ref, i0, _TOL)
   for c in range(1, 4):
     assert np.allclose(result.Sigma_iw_data[c], result.Sigma_iw_data[0])
 
-  full = CthybSolver(dict(_SOLVER, h_int="full"), comm_size=mpi.size).solve(
-    problem, occupations_only=False, chkpt=None)
+  full = cthyb_adapter.solve(
+    replace(problem, h_int="full"), dict(_SOLVER), chkpt=None)
   full.validate(problem)
   _compare(full, ref, i0, _TOL)
   from coqui.dmft.triqs_utils import problem_to_triqs
-  op_full = problem_to_triqs(problem, h_int_kind="full", screen_j=False, real_hamiltonian=True).h_int
-  op_kan = problem_to_triqs(problem, h_int_kind="kanamori", screen_j=False, real_hamiltonian=True).h_int
+  op_full = problem_to_triqs(replace(problem, h_int="full")).h_int
+  op_kan = problem_to_triqs(replace(problem, h_int="kanamori")).h_int
   assert len(list(op_full - op_kan)) == 0
 
-  density = CthybSolver(dict(_SOLVER, h_int="density"), comm_size=mpi.size).solve(
-    problem, occupations_only=False, chkpt=None)
+  density = cthyb_adapter.solve(
+    replace(problem, h_int="density"), dict(_SOLVER), chkpt=None)
   assert abs(density.Sigma_iw_data[0][i0, 0, 0] - ref["Sigma_dyn_iw"][i0, 0]) > _TOL["sigma0"]
 
   rho = np.diag(np.concatenate([result.orbital_occupations[name] for name, _ in problem.gf_struct]))

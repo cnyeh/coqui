@@ -1,6 +1,6 @@
 """
 Per-impurity step of the GW+EDMFT driver (coqui.dmft.scf_driver._solve_impurity and
-_degenerate_blocks, _make_solvers) on the Hubbard–Holstein dimer with CT-SEG.
+_degenerate_blocks, _check_solver_adapter) on the Hubbard–Holstein dimer with CT-SEG.
 Serial: python -m pytest <this file> -v     (from outside the repository)
 MPI:    mpirun -n 2 python -m pytest <this file> -v
 """
@@ -12,8 +12,9 @@ pytest.importorskip("triqs_ctseg", reason="triqs_ctseg is required for this test
 pytest.importorskip("coqui._lib.iaft_module", reason="the DLR IAFT binding is required")
 
 from triqs.utility import mpi
-from coqui.dmft.ctseg import CtsegSolver
-from coqui.dmft.scf_driver import _solve_impurity, _make_solvers, _degenerate_blocks
+from coqui.dmft.ctseg import ctseg_adapter
+from coqui.dmft.scf_driver import _solve_impurity, _check_solver_adapter, _degenerate_blocks
+from coqui.dmft.solver_api import register_solver_adapter
 from coqui.dmft.tests.hubbard_holstein_dimer import DimerParams, DimerED, make_iaft, make_problem
 
 _SOLVER = {"n_cycles": 100000, "n_warmup_cycles": 2000, "length_cycle": 50, "random_seed": 21,
@@ -47,22 +48,21 @@ def test_solve_impurity_chemical_potential():
     shifted_ed = DimerED(DimerParams(eps=params.eps - 0.3))
     target = float(shifted_ed.occupations().sum())
     problem.target_density = target
-    imp_params = {"chemical_potential": {"tolerance": 0.02}}
-    solver = CtsegSolver(dict(_SOLVER, mu_search={"n_cycles": 20000}), comm_size=mpi.size)
-    result = _solve_impurity(solver=solver, problem=problem, imp_params=imp_params, chkpt=None)
+    imp_params = {"chemical_potential": {"tolerance": 0.02},
+                  "solver": dict(_SOLVER, type="ctseg"), "solver_chemical_potential": {"n_cycles": 20000}}
+    result = _solve_impurity(problem=problem, imp_params=imp_params, chkpt=None)
     found = float(DimerED(DimerParams(eps=params.eps - problem.mu_shift)).occupations().sum())
     assert abs(found - target) < _DENSITY_TOL
     assert abs(result.density - target) < _DENSITY_TOL
-    solver = CtsegSolver(dict(_SOLVER), comm_size=mpi.size)
     problem.mu_shift = 0.0
-    result = _solve_impurity(solver=solver, problem=problem, imp_params={}, chkpt=None)
+    result = _solve_impurity(problem=problem, imp_params={"solver": dict(_SOLVER, type="ctseg")}, chkpt=None)
     assert problem.mu_shift == 0.0
     assert abs(result.density - DimerED(params).occupations().sum()) < _DENSITY_TOL
 
 
-def test_degenerate_blocks_and_make_solvers():
-    """_degenerate_blocks decides the degenerate groups of an impurity and _make_solvers builds
-    one backend per impurity block with the capability checks.
+def test_degenerate_blocks_and_check_solver_adapter():
+    """_degenerate_blocks decides the degenerate groups of an impurity and _check_solver_adapter
+    accepts an impurity block whose solver adapter can do what the block asks for.
 
     Setup: the dimer's hybridization in an Input dict, as the loop lays it out.
 
@@ -71,44 +71,46 @@ def test_degenerate_blocks_and_make_solvers():
          the dimer's hybridization (both orbitals degenerate: [[0, 1]] from ModEST on the same
          real-forced Delta) when only degenerate_blk_thresh is set, and None when neither is
          set; it modifies no argument.
-      2. _make_solvers on two blocks (ctseg with and without a mu_search table) returns two
-         CtsegSolver instances; the second has occupations_only None.
-      3. _make_solvers with screen_type "gw_edmft" and a block whose solver declares no
-         polarization raises ValueError (a dummy class registered under "nopi" for the test).
+      2. _check_solver_adapter accepts a ctseg block with a chemical-potential search and one
+         without; a block with an unknown solver type raises ValueError naming it.
+      3. An adapter without solve_occupations (an object with only solve, registered under
+         "nosearch" for the test): accepted for a block without a search; ValueError naming
+         solve_occupations for a block with a chemical_potential entry.
+      4. A block with a solver_chemical_potential table and no chemical_potential entry (the
+         table would never be read): ValueError naming chemical_potential.
     """
     params = DimerParams()
     iaft = make_iaft(params)
     problem = make_problem(params, iaft, dlr_wmax=20.0, dlr_eps=1e-10)
     Input = {"delta_iw": problem.delta_wsab, "gf_struct": problem.gf_struct, "degenerate_blk": [[0, 1]]}
-    solver = CtsegSolver(dict(_SOLVER), comm_size=mpi.size)
     imp_params = {"degenerate_blk": [[1, 0]], "degenerate_blk_thresh": 1e-3}
     assert _degenerate_blocks(Input=Input, imp_params=imp_params, iaft=iaft, dlr_wmax=20.0,
-                              dlr_eps=1e-10, solver=solver) == [[1, 0]]
+                              dlr_eps=1e-10) == [[1, 0]]
     imp_params = {"degenerate_blk_thresh": 1e-3}
     inferred = _degenerate_blocks(Input=Input, imp_params=imp_params, iaft=iaft, dlr_wmax=20.0,
-                                  dlr_eps=1e-10, solver=solver)
+                                  dlr_eps=1e-10)
     assert [sorted(map(int, g)) for g in inferred] == [[0, 1]]
     assert imp_params == {"degenerate_blk_thresh": 1e-3} and Input["degenerate_blk"] == [[0, 1]]
-    assert _degenerate_blocks(Input=Input, imp_params={}, iaft=iaft, dlr_wmax=20.0, dlr_eps=1e-10,
-                              solver=solver) is None
-    blocks = [{"solver": dict(_SOLVER, type="ctseg", mu_search={"n_cycles": 40 * mpi.size}),
+    assert _degenerate_blocks(Input=Input, imp_params={}, iaft=iaft, dlr_wmax=20.0, dlr_eps=1e-10) is None
+    blocks = [{"solver": dict(_SOLVER, type="ctseg"), "solver_chemical_potential": {"n_cycles": 40 * mpi.size},
                "chemical_potential": {"tolerance": 0.1}},
               {"solver": dict(_SOLVER, type="ctseg")}]
-    solvers = _make_solvers(impurity_params_list=blocks, comm_size=mpi.size, screen_type="gw_edmft")
-    assert [type(s) for s in solvers] == [CtsegSolver, CtsegSolver]
-    assert solvers[0].mu_search_params["n_cycles"] == 40
-    assert solvers[1].mu_search_params["n_cycles"] == max(1, int(int(_SOLVER["n_cycles"] * 0.05) / mpi.size))
-    from coqui.dmft.solver_api import ImpuritySolver, SolverCapabilities, register_solver
+    for index, block in enumerate(blocks):
+        _check_solver_adapter(imp_index=index, imp_params=block)
+    with pytest.raises(ValueError, match="no_such_solver"):
+        _check_solver_adapter(imp_index=0, imp_params={"solver": {"type": "no_such_solver"}})
 
-    class _NoPi(ImpuritySolver):
-        name = "nopi"
-        capabilities = SolverCapabilities(occupations_only_solve=False, general_h_int=False,
-                                          offdiag_delta=False, complex_hamiltonian=False,
-                                          retarded_interaction="density", polarization="never")
+    class NoSearchAdapter:
+        """An adapter with the production solve only."""
+        @staticmethod
+        def solve(problem, solver_params, *, chkpt=None, solver_output=None):
+            raise NotImplementedError
 
-        def __init__(self, solver_params, *, comm_size):
-            pass
-
-    register_solver("nopi", _NoPi)
-    with pytest.raises(ValueError, match="polarization"):
-        _make_solvers(impurity_params_list=[{"solver": {"type": "nopi"}}], comm_size=1, screen_type="gw_edmft")
+    register_solver_adapter("nosearch", NoSearchAdapter)
+    _check_solver_adapter(imp_index=0, imp_params={"solver": {"type": "nosearch"}})
+    with pytest.raises(ValueError, match="solve_occupations"):
+        _check_solver_adapter(imp_index=0, imp_params={"solver": {"type": "nosearch"},
+                                                       "chemical_potential": {"tolerance": 0.1}})
+    with pytest.raises(ValueError, match="no 'chemical_potential' entry"):
+        _check_solver_adapter(imp_index=0, imp_params={"solver": dict(_SOLVER, type="ctseg"),
+                                                       "solver_chemical_potential": {"n_cycles": 10}})

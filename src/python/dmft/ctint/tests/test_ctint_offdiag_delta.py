@@ -1,5 +1,5 @@
 """
-CT-INT backend with matrix-valued blocks (coqui.dmft.ctint.CtintSolver, offdiag_delta): h0 and
+CT-INT backend with matrix-valued blocks (coqui.dmft.ctint.ctint_adapter, offdiag_delta): h0 and
 Delta off-diagonal inside a block, checked against the exactly solvable two-orbital impurity.
 Serial: python -m pytest <this file> -v     (from outside the repository)
 MPI:    mpirun -n 2 python -m pytest <this file> -v
@@ -12,7 +12,7 @@ pytest.importorskip("triqs_ctint", reason="triqs_ctint is required for this back
 pytest.importorskip("coqui._lib.iaft_module", reason="the DLR IAFT binding is required")
 
 from triqs.utility import mpi
-from coqui.dmft.ctint import CtintSolver
+from coqui.dmft.ctint import ctint_adapter
 from coqui.dmft.tests.kanamori_holstein_dimer import (KanamoriParams, KanamoriED, make_iaft, make_problem,
                                                       GF_STRUCT_BLOCKS, COLOR_SPIN)
 
@@ -31,7 +31,7 @@ from coqui.dmft.tests.kanamori_holstein_dimer import (KanamoriParams, KanamoriED
 # exact) and the boson coupling g = 0.3: at g = 0.5 the Hartree-Fock and polaron terms of
 # Sigma_infty_00 cancel exactly for these U, U', which would make its check vacuous.
 _SOLVER = {"n_cycles": 20000, "n_warmup_cycles": 500, "length_cycle": 200, "n_tau_chi2": 201,
-           "random_seed": 11, "alpha_mode": "half_filling"}
+           "random_seed": 11, "alpha_mode": "trivial"}
 _TOL = {"density": 0.01, "g00_rel": 0.003, "g01": 5e-4, "sigma00": 6e-3, "sigma01": 1.5e-3,
         "sigma_infty00": 3e-3, "sigma_infty01": 8e-4, "w_rel": 0.1, "pi_rel": 0.3}
 
@@ -42,13 +42,13 @@ def _i0(wn):
 
 
 def test_ctint_offdiag_delta():
-  """CtintSolver.solve with one 2x2 block per spin reproduces the exact solution of an impurity whose
+  """ctint_adapter.solve with one 2x2 block per spin reproduces the exact solution of an impurity whose
   h0 and Delta are both off-diagonal.
 
   Setup: the two-orbital impurity (beta 20, U 1, U' 0.5, J 0, eps -0.5, V 1, g 0.3, one retarded
   pole, ~2.1 electrons) with the inter-orbital hopping t = 0.15 and the cross hybridization
   V_01 = 0.15, in the layout GF_STRUCT_BLOCKS [("up_0", 2), ("down_0", 2)] with degenerate_blk
-  [[0, 1]]; the budget _SOLVER; a CtintSolver for comm_size = the MPI size.
+  [[0, 1]]; the budget _SOLVER.
 
   Cases:
     1. Production solve: validate(problem); the density, the 2x2 matrices G(iw0), Sigma_dyn(iw0)
@@ -75,8 +75,7 @@ def test_ctint_offdiag_delta():
   sigma_infty_ex = ref["Sigma_infty_full"][np.ix_(up, up)]
   assert abs(g_ex[0, 1]) > 0.05 and abs(sigma_ex[0, 1]) > 5e-3 and abs(sigma_infty_ex[0, 1]) > 0.02
 
-  result = CtintSolver(dict(_SOLVER), comm_size=mpi.size).solve(problem, occupations_only=False,
-                                                              chkpt=None)
+  result = ctint_adapter.solve(problem, dict(_SOLVER), chkpt=None)
   result.validate(problem)
   assert abs(result.density - ref["occupations"].sum()) < _TOL["density"]
   g = result.G_iw_data[0][i0]

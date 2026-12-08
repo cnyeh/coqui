@@ -1,5 +1,5 @@
 """
-CT-INT backend of the impurity-solver interface (coqui.dmft.ctint.CtintSolver), checked against
+CT-INT backend of the impurity-solver interface (coqui.dmft.ctint.ctint_adapter), checked against
 the exactly solvable Hubbard–Holstein dimer.
 Serial: python -m pytest <this file> -v     (from outside the repository)
 MPI:    mpirun -n 2 python -m pytest <this file> -v
@@ -12,8 +12,8 @@ pytest.importorskip("triqs_ctint", reason="triqs_ctint is required for this back
 pytest.importorskip("coqui._lib.iaft_module", reason="the DLR IAFT binding is required")
 
 from triqs.utility import mpi
-from coqui.dmft.ctint import CtintSolver
-from coqui.dmft.solver_api import ImpurityProblem, make_solver
+from coqui.dmft.ctint import ctint_adapter
+from coqui.dmft.solver_api import get_solver_adapter
 from coqui.dmft.tests.hubbard_holstein_dimer import DimerParams, DimerED, make_iaft, make_problem
 
 # Monte Carlo budget (n_cycles is the total over ranks; the chiAB measurement dominates the cost, so
@@ -23,19 +23,17 @@ from coqui.dmft.tests.hubbard_holstein_dimer import DimerParams, DimerED, make_i
 # (4 on one rank, 6 on two, 6 on four; base seeds 11 and 111), where triqs_ctint is not reproducible
 # at a fixed seed, so every run is a fresh sample. Largest deviations: density 7.6e-3; |G(iw0)|
 # 0.12 %; Sigma_dyn(iw0) 6.7e-3; Sigma_infty 1.5e-4; W 5.1 %; Pi 29 %; the occupations-only density
-# against the production one 3.5e-2 (two independent samples); sigma_infty_mismatch 4.2e-3 here and
-# 5.7e-3 over 17 further solves. A single python process, in which TRIQS runs without MPI, is
-# deterministic and gives a far smaller sigma_infty_mismatch (7e-6 at seed 11); the tolerances are
-# not set by that mode. The Pi deviation is mostly a bias, the plateau subtraction of chiAB(tau): on
+# against the production one 3.5e-2 (two independent samples). A single python process, in which
+# TRIQS runs without MPI, is deterministic; the tolerances are not set by that mode. The Pi deviation is mostly a bias, the plateau subtraction of chiAB(tau): on
 # this finite system the connected correlator has not decayed by beta/2, so chi(iv0) is ~8 % low,
 # and the Dyson step Pi = chi/(U chi - 1) amplifies that by 1/(1 - U chi) ~ 2.8 (the density route,
 # chi - beta n n, was 25 % off the other way: the measured densities' noise times beta). Pi's
 # tolerance is therefore loose and pins the sign and magnitude only, while D0 = D/2 and the sign of
 # u are pinned by Sigma_dyn, Sigma_infty and W.
 _SOLVER = {"n_cycles": 20000, "n_warmup_cycles": 500, "length_cycle": 200, "n_tau_chi2": 201,
-           "random_seed": 11, "alpha_mode": "half_filling"}
+           "random_seed": 11, "alpha_mode": "trivial"}
 _TOL = {"density": 0.025, "density_occupations_only": 0.1, "g0_rel": 0.005, "sigma0": 0.02,
-        "sigma_infty": 5e-4, "sigma_infty_mismatch": 0.02, "w_rel": 0.15, "pi_rel": 0.9}
+        "sigma_infty": 5e-4, "w_rel": 0.15, "pi_rel": 0.9}
 
 
 @pytest.fixture(scope="module")
@@ -53,10 +51,9 @@ def _i0(wn):
 
 
 def test_ctint_solver_solve(dimer):
-  """CtintSolver.solve reproduces the dimer's exact solution within the Monte Carlo tolerances.
+  """ctint_adapter.solve reproduces the dimer's exact solution within the Monte Carlo tolerances.
 
-  Setup: the dimer (beta 20, U 2, one retarded pole), degenerate_blk [[0, 1]], the budget _SOLVER;
-  one CtintSolver constructed for comm_size = the MPI size.
+  Setup: the dimer (beta 20, U 2, one retarded pole), degenerate_blk [[0, 1]], the budget _SOLVER.
 
   Cases (2 depends on the result of 1 for the comparison only):
     1. Production solve: result shapes pass validate(problem); density, |G(iw0)|, Sigma_dyn(iw0),
@@ -65,26 +62,16 @@ def test_ctint_solver_solve(dimer):
        Sigma_infty and W through the retarded channel), the sign of u (the alpha direction of the
        D0 vertices: a wrong one gives a sign far below 1) and the Hartree-Fock Sigma_infty with
        the polaron shift. The two spin blocks are equal
-       (averaged over the degenerate group). Diagnostics carry average_sign, average_order,
-       max_cond and sigma_infty_mismatch (alpha shift + M_hartree against the Hartree-Fock
-       Sigma_infty, within _TOL["sigma_infty_mismatch"]: a wrong static part of either shows here);
-       solver_data the four library objects.
+       (averaged over the degenerate group). Diagnostics carry average_sign and
+       average_order; solver_data the four library objects.
     2. Occupations-only solve: no Sigma, Pi None; density within _TOL["density_occupations_only"]
        of case 1's (two independent Monte Carlo samples);
        diagnostics carry average_sign.
-    3. A gf_struct with blocks of unequal size is rejected by solve with ValueError naming
-       "equal size", before any solver is built (the problem is the dimer's arrays padded to
-       three orbitals per spin in blocks of size 1 and 2; only the block check runs).
-    4. Construction: h_int "full" raises ValueError naming "density"; an unknown alpha_mode
-       ("library") raises ValueError naming it; a key this backend does not implement raises
-       ValueError naming it also when it sits in the mu_search table (restart_n_warmup_cycles, a
-       CT-SEG cycle control the search set would otherwise forward to triqs_ctint and fail on at
-       the first search solve);
-       make_solver({"type": "ctint", ...}) returns a CtintSolver with the cycle controls resolved.
+    3. An unknown alpha_mode ("library") raises ValueError naming it, before any Monte Carlo;
+       get_solver_adapter("ctint") is the adapter module.
   """
   params, iaft, ref, problem = dimer
-  solver = CtintSolver(dict(_SOLVER), comm_size=mpi.size)
-  result = solver.solve(problem, occupations_only=False, chkpt=None)
+  result = ctint_adapter.solve(problem, dict(_SOLVER), chkpt=None)
   result.validate(problem)
   assert abs(result.density - ref["occupations"].sum()) < _TOL["density"]
   i0 = _i0(ref["wn_f"])
@@ -98,33 +85,15 @@ def test_ctint_solver_solve(dimer):
     got = getattr(result, key)[0][:, 0, 0]
     assert abs(got[0] - exact[0]) / abs(exact[0]) < tol, key
     assert abs(got[1] - exact[1]) / abs(exact[1]) < tol, key
-  assert {"average_sign", "average_order", "max_cond", "sigma_infty_mismatch"} <= set(result.diagnostics)
-  # the constant of the Monte Carlo Sigma against the Hartree-Fock one: two estimates of the same
-  # number, so they agree within the Monte Carlo error (a wrong static term is off by ~0.1 or more)
-  assert result.diagnostics["sigma_infty_mismatch"] < _TOL["sigma_infty_mismatch"]
+  assert {"average_sign", "average_order"} <= set(result.diagnostics)
   assert abs(result.diagnostics["average_sign"]) > 0.5
   assert set(result.solver_data) == {"M_tau", "G_iw", "density", "chiAB_tau"}
 
-  density = solver.solve(problem, occupations_only=True, chkpt=None)
+  density = ctint_adapter.solve_occupations(problem, dict(_SOLVER), {}, chkpt=None)
   assert density.occupations_only and density.Pi_iw_data is None
   assert abs(density.density - result.density) < _TOL["density_occupations_only"]
   assert "average_sign" in density.diagnostics
 
-  nw_f, nw_b = len(ref["wn_f"]), len(ref["wn_b"])
-  unequal = ImpurityProblem(
-    gf_struct=[("up_0", 1), ("up_1", 2), ("down_0", 1), ("down_1", 2)], beta=params.beta, iaft=iaft,
-    dlr_wmax=20.0, dlr_eps=1e-10, h0_sab=np.zeros((2, 3, 3), dtype=complex),
-    delta_wsab=np.zeros((nw_f, 2, 3, 3), dtype=complex), v_abcd=np.zeros((3, 3, 3, 3), dtype=complex),
-    u_weiss_wabcd=np.zeros((nw_b, 3, 3, 3, 3), dtype=complex), target_density=1.0,
-    occupations_sab=np.zeros((2, 3, 3)), degenerate_blk=None)
-  with pytest.raises(ValueError, match="equal size"):
-    solver.solve(unequal, occupations_only=False, chkpt=None)
-
-  with pytest.raises(ValueError, match="density"):
-    CtintSolver(dict(_SOLVER, h_int="full"), comm_size=1)
   with pytest.raises(ValueError, match="alpha_mode"):
-    CtintSolver(dict(_SOLVER, alpha_mode="library"), comm_size=1)
-  with pytest.raises(ValueError, match="restart_n_warmup_cycles"):
-    CtintSolver(dict(_SOLVER, mu_search={"restart_n_warmup_cycles": 100}), comm_size=1)
-  made = make_solver({"type": "ctint", "n_cycles": 10, "n_warmup_cycles": 1, "length_cycle": 1}, comm_size=1)
-  assert isinstance(made, CtintSolver) and made.production_params["n_cycles"] == 10
+    ctint_adapter.solve_occupations(problem, dict(_SOLVER, alpha_mode="library"), {}, chkpt=None)
+  assert get_solver_adapter("ctint") is ctint_adapter

@@ -1,6 +1,7 @@
 """
-The two alpha_mode settings of the CT-INT backend (coqui.dmft.ctint.CtintSolver), "occupation" and
-"half_filling", checked against the exactly solvable two-orbital impurity with almost empty orbitals.
+The alpha keys of the CT-INT backend (coqui.dmft.ctint.ctint_adapter): alpha_mode "automatic" and
+"trivial", delta and an explicit alpha, checked against the exactly solvable two-orbital impurity
+with almost empty orbitals.
 Serial: python -m pytest <this file> -v     (from outside the repository)
 MPI:    mpirun -n 2 python -m pytest <this file> -v
 """
@@ -12,7 +13,8 @@ pytest.importorskip("triqs_ctint", reason="triqs_ctint is required for this back
 pytest.importorskip("coqui._lib.iaft_module", reason="the DLR IAFT binding is required")
 
 from triqs.utility import mpi
-from coqui.dmft.ctint import CtintSolver
+from coqui.dmft.ctint import ctint_adapter
+from coqui.dmft.triqs_utils import problem_to_triqs
 from coqui.dmft.tests.kanamori_holstein_dimer import (KanamoriParams, KanamoriED, make_iaft, make_problem,
                                                       GF_STRUCT_BLOCKS, COLOR_SPIN)
 
@@ -25,12 +27,17 @@ from coqui.dmft.tests.kanamori_holstein_dimer import (KanamoriParams, KanamoriED
 # triqs_ctint is not reproducible at a fixed seed (two runs of the same seed on 2 ranks differ at
 # the level of the seed spread), so every run is a fresh sample: the tolerances are three times the
 # largest deviation over the samples. The efficiency difference is the point of the modes: at the
-# occupation 0.032 the half-filling shifts give expansion order 17.5 and ~18 s per solve on 4 ranks,
-# the occupation-centred ones order 0.17, sign 0.98 and ~5 s.
+# occupation 0.032 the shifts of "trivial" give expansion order 17.5 and ~18 s per solve on 4 ranks,
+# those of "automatic" order 0.17, sign 0.98 and ~5 s. The samples were taken without a width on
+# the cross entries; the default widths (0.02 and 0.01) move the sign and the order of this model
+# by less than the seed spread. density_n_s_1 is for the occupations-only solve (5 % of the
+# cycles): over five base seeds the density was off by up to 2.5e-3 on one rank and 5.5e-4 on two,
+# the same as with two auxiliary spins (2.5e-3 and 9.4e-4).
 _SOLVER = {"n_cycles": 20000, "n_warmup_cycles": 500, "length_cycle": 200, "n_tau_chi2": 201,
            "random_seed": 11}
 _TOL = {"density": 6e-3, "g00_rel": 6e-3, "g01": 3e-3, "sigma00": 1.5e-2, "sigma01": 1e-2,
-        "sigma_infty00": 2e-3, "sigma_infty01": 8e-4, "w1_rel": 0.05, "w0_rel": 0.3}
+        "sigma_infty00": 2e-3, "sigma_infty01": 8e-4, "w1_rel": 0.05, "w0_rel": 0.3,
+        "density_n_s_1": 8e-3}
 
 
 def _i0(wn):
@@ -60,34 +67,34 @@ def _compare(result, ref, i0):
   assert result.Pi_iw_data[0].shape == w.shape and np.isfinite(result.Pi_iw_data[0]).all()
 
 
-def test_ctint_alpha_modes(monkeypatch):
-  """CtintSolver.solve reproduces the exact solution with either alpha_mode: "occupation" (the
+def test_ctint_alpha_modes():
+  """ctint_adapter.solve reproduces the exact solution with either alpha_mode: "automatic" (the
   default) centres the shifts on the Hartree-Fock reference of the impurity, at a far lower
-  expansion order for almost empty orbitals than "half_filling", and warns before sampling when a
-  reference occupation is far from 0 and 1.
+  expansion order for almost empty orbitals than "trivial"; delta sets the two half-widths and
+  alpha replaces the construction.
 
   Setup: the two-orbital impurity (beta 20, U 1, U' 0.5, J 0, g 0.3, V 1, t 0.15, V_01 0.15) in
   the layout GF_STRUCT_BLOCKS with degenerate_blk [[0, 1]], so every block has an off-diagonal
-  density; eps = 3.5 for cases 1 and 2 (every colour holds 0.032 electrons), eps = -0.5 for
-  case 3 (about half filling); the budget _SOLVER; app_log replaced by a recorder for the warning
-  checks.
+  density; eps = 3.5 (every colour holds 0.032 electrons); the budget _SOLVER.
 
   Cases (2 compares its expansion order with 1):
     1. No alpha_mode key: validate(problem); every quantity within _TOL of ED (_compare); the
-       diagnostics hold alpha_centers within 0.005 of the exact occupations (the Hartree-Fock
-       occupations of an almost empty orbital), alpha_delta 0.02, a nonzero alpha_offdiag_max (the
-       cross entries of the static vertices inside a block are in use), average_order below 1 and
-       average_sign above 0.9; no warning logged. The solve itself raises if the density matrix
-       of the library's shifted Weiss field differs from the Hartree-Fock reference, so passing
-       also pins the reference against triqs_ctint's own construction, cross entries and
-       retarded Hartree field included.
-    2. alpha_mode "half_filling" on the same problem: the same agreement with ED (the alpha is
+       diagnostics hold alpha_delta [0.02, 0.02], alpha_n_s 2, average_order below 1 and
+       average_sign above 0.9.
+    2. alpha_mode "trivial" on the same problem: the same agreement with ED (the alpha is
        compensated exactly, so the shifts move the cost only) at an average_order above 10;
-       alpha_centers 0.5, alpha_delta 0.51, alpha_offdiag_max 0.
-    3. An occupations-only solve of the half-filled problem without the alpha_mode key: one
-       [WARNING] naming "half_filling" is logged for the reference occupation (a low-sign warning
-       may follow it; the Monte Carlo result of this case is not checked).
-    4. alpha_delta overrides the half-width of either mode (describe() reports it).
+       alpha_delta [0.51, 0.01].
+    3. delta with three components raises ValueError naming delta, before any Monte Carlo.
+    4. An explicit alpha, occupations-only solve: every diagonal shift at 0.4 -+ 0.61 (outside
+       [0, 1]; opposite directions on the static vertices, all repulsive here, the same direction
+       on the retarded ones), no cross entries. The diagnostics hold no alpha_delta, alpha_n_s 2
+       and an average_sign above 0.9 (shifts outside [0, 1] are sign-definite). A
+       tensor with one vertex too many is rejected by triqs_ctint (RuntimeError naming the shape).
+    5. n_s: 1 with "automatic", occupations-only solve: alpha_n_s 1, the density within
+       _TOL["density_n_s_1"] of ED (the shifts of one auxiliary spin are still compensated
+       exactly, on a reference displaced from the Hartree-Fock one); n_s 1 with "trivial" and
+       n_s 3 are refused by the construction (AssertionError, as in triqs_ctint), before any
+       Monte Carlo.
   """
   params = KanamoriParams(U=1.0, Uprime=0.5, J=0.0, g=0.3, eps=3.5, t=0.15, V_01=0.15)
   iaft = make_iaft(params, wmax=20.0, eps=1e-10)
@@ -96,34 +103,47 @@ def test_ctint_alpha_modes(monkeypatch):
                          gf_struct=GF_STRUCT_BLOCKS)
   i0 = _i0(ref["wn_f"])
   assert np.all(ref["occupations"] < 0.05)
-  logged = []
-  monkeypatch.setattr("coqui.dmft.ctint.ctint_solver.app_log", lambda level, msg: logged.append((level, msg)))
 
-  occupation = CtintSolver(dict(_SOLVER), comm_size=mpi.size).solve(
-    problem, occupations_only=False, chkpt=None)
+  occupation = ctint_adapter.solve(
+    problem, dict(_SOLVER), chkpt=None)
   occupation.validate(problem)
   _compare(occupation, ref, i0)
   d = occupation.diagnostics
-  assert np.abs(d["alpha_centers"] - ref["occupations"]).max() < 0.005 and d["alpha_delta"] == 0.02
-  assert d["alpha_offdiag_max"] > 1e-3
+  assert np.allclose(d["alpha_delta"], [0.02, 0.02]) and d["alpha_n_s"] == 2
   assert d["average_order"] < 1.0 and d["average_sign"] > 0.9
-  assert not any("[WARNING]" in msg for _, msg in logged)
 
-  half = CtintSolver(dict(_SOLVER, alpha_mode="half_filling"), comm_size=mpi.size).solve(
-    problem, occupations_only=False, chkpt=None)
-  _compare(half, ref, i0)
-  d = half.diagnostics
+  trivial = ctint_adapter.solve(
+    problem, dict(_SOLVER, alpha_mode="trivial"), chkpt=None)
+  _compare(trivial, ref, i0)
+  d = trivial.diagnostics
   assert d["average_order"] > 10.0
-  assert np.allclose(d["alpha_centers"], 0.5) and d["alpha_delta"] == 0.51 and d["alpha_offdiag_max"] == 0.0
+  assert np.allclose(d["alpha_delta"], [0.51, 0.01])
 
-  filled = KanamoriParams(U=1.0, Uprime=0.5, J=0.0, g=0.3, eps=-0.5, t=0.15, V_01=0.15)
-  problem_filled = make_problem(filled, make_iaft(filled, wmax=20.0, eps=1e-10), dlr_wmax=20.0,
-                                dlr_eps=1e-10, degenerate_blk=((0, 1),), gf_struct=GF_STRUCT_BLOCKS)
-  logged.clear()
-  CtintSolver(dict(_SOLVER, n_cycles=200, n_warmup_cycles=20), comm_size=mpi.size).solve(
-    problem_filled, occupations_only=True, chkpt=None)
-  advisory = [msg for _, msg in logged if "[WARNING]" in msg and "reference occupation" in msg]
-  assert len(advisory) == 1 and "half_filling" in advisory[0]
+  with pytest.raises(ValueError, match="delta"):
+    ctint_adapter.solve_occupations(problem, dict(_SOLVER, delta=[0.1, 0.1, 0.1]), {}, chkpt=None)
 
-  assert "+- 0.05" in CtintSolver(dict(_SOLVER, alpha_delta=0.05), comm_size=1).describe()
-  assert "+- 0.6" in CtintSolver(dict(_SOLVER, alpha_mode="half_filling", alpha_delta=0.6), comm_size=1).describe()
+  inputs = problem_to_triqs(problem)
+  n_terms = len(list(inputs.h_int))
+  n_d0 = sum(size for _, size in GF_STRUCT_BLOCKS)**2
+  assert all(np.real(coef) > 0 for _, coef in inputs.h_int)
+  alpha = np.zeros((n_terms + n_d0, 2, 2, 2))
+  for s, sgn in enumerate((1.0, -1.0)):
+    alpha[:n_terms, 0, 0, s] = 0.4 - sgn * 0.61
+    alpha[:n_terms, 1, 1, s] = 0.4 + sgn * 0.61
+    alpha[n_terms:, 0, 0, s] = 0.4 + sgn * 0.61
+    alpha[n_terms:, 1, 1, s] = 0.4 + sgn * 0.61
+  given = ctint_adapter.solve_occupations(
+    problem, dict(_SOLVER, alpha=alpha), {}, chkpt=None)
+  d = given.diagnostics
+  assert "alpha_delta" not in d and d["alpha_n_s"] == 2 and d["average_sign"] > 0.9
+  with pytest.raises(RuntimeError, match="Alpha tensor shape"):
+    ctint_adapter.solve_occupations(
+      problem, dict(_SOLVER, alpha=np.zeros((n_terms + n_d0 + 1, 2, 2, 2))), {}, chkpt=None)
+
+  single = ctint_adapter.solve_occupations(
+    problem, dict(_SOLVER, n_s=1), {}, chkpt=None)
+  assert single.diagnostics["alpha_n_s"] == 1
+  assert abs(single.density - ref["occupations"].sum()) < _TOL["density_n_s_1"]
+  for bad in (dict(alpha_mode="trivial", n_s=1), dict(n_s=3)):
+    with pytest.raises(AssertionError):
+      ctint_adapter.solve_occupations(problem, dict(_SOLVER, **bad), {}, chkpt=None)

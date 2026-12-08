@@ -3,6 +3,8 @@ CoQuí-array to TRIQS conversion of the impurity problem (coqui.dmft.triqs_utils
 Serial: python -m pytest <this file> -v     (from outside the repository)
 MPI:    mpirun -n 2 python -m pytest <this file> -v
 """
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
@@ -51,9 +53,9 @@ def _two_orbital_problem(iaft, *, degenerate_blk=None, mu_shift=0.0, offdiag=0.0
     for i in range(norb):
         for j in range(norb):
             u[:, i, i, j, j] = -0.8 / (1.0 + nu**2)
-    return ImpurityProblem(gf_struct=_GF_STRUCT, beta=iaft.beta, iaft=iaft, dlr_wmax=10.0,
+    return ImpurityProblem(gf_struct=_GF_STRUCT, iaft=iaft, dlr_wmax=10.0,
                            dlr_eps=1e-10, h0_sab=h0, delta_wsab=delta, v_abcd=v, u_weiss_wabcd=u,
-                           target_density=2.0, occupations_sab=np.zeros((2, norb, norb)),
+                           target_density=2.0,
                            degenerate_blk=degenerate_blk, mu_shift=mu_shift)
 
 
@@ -109,22 +111,21 @@ def test_problem_to_triqs(iaft):
          is measured and dropped by the conversion (real downfolded problems carry such
          elements at the 1e-5 level, which the block cutting has always dropped).
       4. degenerate_blk given as lists of ints (TOML form) works like arrays.
-      5. An unknown h_int_kind raises ValueError naming h_int (whether a backend can take a
-         problem is check_solver_capabilities_for_problem's job, tested with solver_api).
+      5. An unknown h_int of the problem raises ValueError naming h_int.
     """
     problem = _two_orbital_problem(iaft)
-    got = problem_to_triqs(problem, h_int_kind="density", screen_j=False, real_hamiltonian=True)
+    got = problem_to_triqs(problem)
     _assert_same_inputs(got, _legacy(problem))
 
     problem = _two_orbital_problem(iaft, degenerate_blk=[np.array([0, 1]), np.array([2, 3])], mu_shift=0.3)
-    got = problem_to_triqs(problem, h_int_kind="density", screen_j=False, real_hamiltonian=True)
+    got = problem_to_triqs(problem)
     _assert_same_inputs(got, _legacy(problem))
     assert np.allclose([blk[0, 0] for blk in got.h0_blocks], -0.5 - 0.3)   # averaged, then shifted
 
     problem = _two_orbital_problem(iaft, offdiag=0.1, exchange=0.25, imag=0.05)
     problem.h0_sab[:, 0, 1] = problem.h0_sab[:, 1, 0] = 0.02   # between two size-1 blocks: dropped
     assert _between_blocks_max(problem.h0_sab, problem.gf_struct) == pytest.approx(0.02)
-    got = problem_to_triqs(problem, h_int_kind="density", screen_j=False, real_hamiltonian=True)
+    got = problem_to_triqs(problem)
     assert all(blk.shape == (1, 1) for blk in got.h0_blocks)   # the element has nowhere to go
     assert _outside_density_density(problem.v_abcd, keep_exchange=True) == 0.0   # V[0,1,1,0]: exchange, kept
     problem.v_abcd[0, 1, 0, 1] = 0.3                         # neither density-density nor exchange
@@ -134,12 +135,12 @@ def test_problem_to_triqs(iaft):
         0.1 / abs(1j * np.pi * wn_pos.min() / iaft.beta - 0.2), rel=1e-6)
 
     problem = _two_orbital_problem(iaft, degenerate_blk=[[0, 1], [2, 3]])
-    got_lists = problem_to_triqs(problem, h_int_kind="density", screen_j=False, real_hamiltonian=True)
+    got_lists = problem_to_triqs(problem)
     problem = _two_orbital_problem(iaft, degenerate_blk=[np.array([0, 1]), np.array([2, 3])])
     _assert_same_inputs(got_lists, _legacy(problem))
 
     with pytest.raises(ValueError, match="h_int"):
-        problem_to_triqs(problem, h_int_kind="slater", screen_j=False, real_hamiltonian=True)
+        problem_to_triqs(replace(problem, h_int="slater"))
 
 
 def test_analyze_degenerate_blocks(iaft):

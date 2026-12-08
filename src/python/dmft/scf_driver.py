@@ -26,10 +26,8 @@ import triqs_modest as modest
 import coqui
 from coqui.utils.imag_axes_ft import IAFT
 import coqui.dmft as coqui_dmft
-from coqui.dmft.io import convert_gw_edmft_params, resolve_dmft_iteration
-from coqui.dmft.solver_api import (ImpurityProblem, make_solver, 
-                                   check_solver_capabilities_for_gw_edmft,
-                                   check_solver_capabilities_for_problem)
+from coqui.dmft.io import convert_gw_edmft_params, resolve_dmft_iteration, print_solver_parameters
+from coqui.dmft.solver_api import ImpurityProblem, get_solver_adapter
 
 Hartree_eV = 27.211386245988
 
@@ -108,36 +106,43 @@ def run_gw_edmft(h_int, embedding, *, proj_info=None, params: dict):
                 Workflow keys, beside a nested ``solver`` table (required):
 
                     - ``solver`` (dict): ``type`` is the registered name of the backend
-                        (``"ctseg"``, or a name added with ``coqui.dmft.register_solver`` for
-                        an ``ImpuritySolver`` subclass outside the package); every other key is
-                        the backend's. Common to the QMC backends: ``n_cycles``
+                        (``"ctseg"``, ``"ctint"``, ``"cthyb"``, or a name added with
+                        ``coqui.dmft.register_solver_adapter``); every other key is
+                        the solver's. Common to the QMC backends: ``n_cycles``
                         (total over MPI ranks), ``n_warmup_cycles`` and ``length_cycle`` (per
                         rank), ``random_seed`` (base seed; rank ``r`` uses
-                        ``(random_seed + 928374 r) mod (2^31 - 1)``), ``screen_j`` (default
-                        ``False``: include the screened Hund's coupling in the density-density
-                        retarded interaction), ``h_int`` (``"density"``; the other kinds are
-                        reserved for backends with a general interaction). CT-SEG keys: ``n_iw``
+                        ``(random_seed + 928374 r) mod (2^31 - 1)``). CT-SEG keys: ``n_iw``
                         (default ``int(1.4 * max_dlr_idx)``), ``n_tau`` (default
                         ``max(500001, 2 beta wmax + 1)``), ``n_tau_bosonic`` (default ``n_tau``),
                         ``perform_tail_fit`` (default ``False``), ``fit_max_moment`` (``3``),
                         ``fit_min_w`` / ``fit_max_w`` / ``fit_min_n`` / ``fit_max_n``
                         (``None``), ``analytic_hf`` (``True``), ``truncate_uchi`` (``False``),
-                        ``reuse_config`` (``False``) with ``restart_n_warmup_cycles`` (int >= 1,
-                        required with ``reuse_config``); unknown keys are forwarded to CT-SEG's
+                        ``reuse_config`` (``False``) with ``restart_n_warmup_cycles`` (warm-up of a
+                        solve that starts from a stored configuration; default
+                        ``n_warmup_cycles``); unknown keys are forwarded to CT-SEG's
                         ``solve``.
-                        CT-INT keys (``type = "ctint"``; density-density ``h_int`` only, the
+                        CT-INT keys (``type = "ctint"``; the
                         polarization always measured, no configuration reuse): ``n_tau_chi2``
                         (``1001``, the tau points of the density-correlator measurement); the
                         tau grids follow the impurity DLR mesh; unknown keys are forwarded to
                         ``triqs_ctint.Solver.solve``.
-                        CT-HYB keys (``type = "cthyb"``; ``h_int`` = ``"density"``, ``"kanamori"``
-                        or ``"full"``; matrix-valued blocks; no configuration reuse): ``perform_tail_fit`` (``True``) with the window
+                        CT-HYB keys (``type = "cthyb"``; matrix-valued blocks; no configuration reuse): ``perform_tail_fit`` (``True``) with the window
                         ``fit_min_w`` / ``fit_max_w`` (``2.5`` / ``10.0`` Ha, problem- and
                         budget-dependent) and ``fit_max_moment`` (``7``); the meshes and the
                         Lang-Firsov kernel follow the impurity DLR mesh; unknown keys are
                         forwarded to ``triqs_cthyb.Solver.solve``.
                     - ``init_imp_results`` (str, default ``"dc"``): initialization strategy
                         for impurity self-energies (``"dc"`` or ``"zero"``).
+                    - ``h_int`` (str, default ``"density"``): the form of the static
+                        interaction of the impurity problem: ``"density"`` (density-density),
+                        ``"kanamori"`` (with spin flip and pair hopping) or ``"full"`` (the
+                        whole local tensor).
+                    - ``screen_j`` (bool, default ``False``): include the screened Hund's
+                        coupling in the density-density retarded interaction.
+                    - ``real_hamiltonian`` (bool, default ``True``): the impurity problem is
+                        the real one: the imaginary parts of the one-body Hamiltonian, of the
+                        hybridization in imaginary time and of the interactions are dropped.
+                        ``False`` hands the complex problem to the solver library as it is.
                     - ``degenerate_blk`` (list[list[int]], default ``None``): explicit
                         orbital-degeneracy groups for symmetry enforcement.
                     - ``degenerate_blk_thresh`` (float, default ``None``): infer
@@ -169,14 +174,20 @@ def run_gw_edmft(h_int, embedding, *, proj_info=None, params: dict):
 
                              {"nbath_per_orbital_wloc": 3, "nbath_per_orbital_u_weiss": 3}
                     - ``chemical_potential`` (dict, optional): requests the impurity
-                        chemical-potential search; ``tolerance`` (default ``0.1``) is its only
-                        key. The solver parameters of the search's occupations-only solves are
-                        the production ones with the QMC cycle controls of the ``mu_search``
-                        table of the ``solver`` block (``n_cycles``, default 5 % of the
+                        chemical-potential search, with ``tolerance`` (default ``0.1``).
+                        The solver parameters of the search's occupations-only solves are
+                        those of the ``solver`` table with the ``solver_chemical_potential`` table of
+                        the impurity block on top (``n_cycles``, default 5 % of the
                         production total, ``n_warmup_cycles``, ``length_cycle``,
-                        ``restart_n_warmup_cycles``) and its solver-output keys
-                        (``suppress_solver_output``, default ``True``, ``solver_output_file``);
-                        no other key may be set there.
+                        ``restart_n_warmup_cycles``); no other key may be set there.
+                        ``chemical_potential`` also takes ``suppress_solver_output``
+                        (default ``True``) and ``solver_output_file`` for the solves of the
+                        search, with the meaning below.
+                    - ``suppress_solver_output`` (bool, optional): keep the console output
+                        of the solver library during the production solve off the log.
+                        Default ``False``.
+                    - ``solver_output_file`` (str, optional): file the suppressed output is
+                        appended to; discarded when absent.
 
                 A block without ``solver`` is read as the former flat CT-SEG layout for backward compatibility. 
 
@@ -219,8 +230,8 @@ def run_gw_edmft(h_int, embedding, *, proj_info=None, params: dict):
                         "length_cycle": 60,
                         "n_warmup_cycles": 6000,
                         "n_cycles": 2000000,
-                        "mu_search": {"n_cycles": 100000},
                     },
+                    "solver_chemical_potential": {"n_cycles": 100000},
                     "chemical_potential": {"tolerance": 0.1},
                 },
             },
@@ -269,7 +280,10 @@ def run_gw_edmft(h_int, embedding, *, proj_info=None, params: dict):
     
     # one block per impurity: the workflow keys beside the backend's 'solver' table
     impurity_params_list = edmft_params['impurity']
-    solvers = _make_solvers(impurity_params_list, coqui_mpi.comm_size(), wloc_params['screen_type'])
+    for imp_index, imp_params in enumerate(impurity_params_list):
+        _check_solver_adapter(imp_index, imp_params)
+        print_solver_parameters(imp_index, imp_params['solver'],
+                                imp_params.get('solver_chemical_potential'))
 
     coqui_chkpt_h5 = embed_params['outdir']+"/"+embed_params['prefix']+".mbpt.h5"
     if not os.path.exists(coqui_chkpt_h5):
@@ -319,7 +333,7 @@ def run_gw_edmft(h_int, embedding, *, proj_info=None, params: dict):
             # inner EDMFT loop
             _edmft_loop(
                 mf, h_int, proj_info, dmft_state, dmft_chkpt_h5, coqui_chkpt_h5, 
-                gloc_params, wloc_params, solvers, impurity_params_list, embed_params,
+                gloc_params, wloc_params, impurity_params_list, embed_params,
                 iterative_params, edmft_iter_per_loop
             )
 
@@ -362,7 +376,7 @@ def _gw_loop(mf, h_int, proj_info,
 
 
 def _edmft_loop(mf, h_int, proj_info, dmft_state, dmft_chkpt_h5, coqui_chkpt_h5, 
-               gloc_params, wloc_params, solvers, impurity_params_list, embed_params,
+               gloc_params, wloc_params, impurity_params_list, embed_params,
                iterative_params, num_iter):
 
     coqui_mpi = mf.mpi()
@@ -406,7 +420,6 @@ def _edmft_loop(mf, h_int, proj_info, dmft_state, dmft_chkpt_h5, coqui_chkpt_h5,
             coqui_dmft.print_title_box(f"IMPURITY {imp_index}")
 
             imp_params = impurity_params_list[imp_index]
-            solver = solvers[imp_index]
             Res, Input = dmft_state.impurity_results[imp_index], dmft_state.impurity_inputs[imp_index]
             Input['Gloc_t'] = G_t
             Input['Wloc_t'] = coqui_dmft.chemistry_to_product_basis(W_t)
@@ -463,22 +476,22 @@ def _edmft_loop(mf, h_int, proj_info, dmft_state, dmft_chkpt_h5, coqui_chkpt_h5,
             # degenerate groups of blocks: fixed on the first hybridization of this impurity
             if Input.get('degenerate_blk') is None:
                 Input['degenerate_blk'] = _degenerate_blocks(
-                    Input, imp_params, dmft_state.iaft, dmft_state.dlr_wmax, dmft_state.dlr_eps,
-                    solver)
+                    Input, imp_params, dmft_state.iaft, dmft_state.dlr_wmax, dmft_state.dlr_eps)
             # impurity problem in CoQui's data format. 
             problem = ImpurityProblem(
-                gf_struct=Res['gf_struct'], beta=dmft_state.iaft.beta, iaft=dmft_state.iaft,
+                gf_struct=Res['gf_struct'], iaft=dmft_state.iaft,
                 dlr_wmax=dmft_state.dlr_wmax, dlr_eps=dmft_state.dlr_eps,
                 h0_sab=Input['h0'], delta_wsab=Input['delta_iw'], v_abcd=Input['Vloc'],
                 u_weiss_wabcd=Input['u_weiss_iw'], target_density=Input['density'],
-                occupations_sab=Input['occupations_sab'], degenerate_blk=Input['degenerate_blk'])
-            check_solver_capabilities_for_problem(solver=solver, problem=problem)
+                degenerate_blk=Input['degenerate_blk'],
+                real_hamiltonian=imp_params.get('real_hamiltonian', True),
+                h_int=imp_params.get('h_int', 'density'), screen_j=imp_params.get('screen_j', False))
             dmft_state.save_impurity_inputs(dmft_chkpt_h5, imp_index)
 
             # Call impurity solver, and store sigma_imp, vhf_imp, and pi_imp in "Res"
             chkpt = {'h5': dmft_chkpt_h5, 'impurity': imp_index,
                      'iteration': dmft_state.iteration, 'save': True}
-            result = _solve_impurity(solver, problem, imp_params, chkpt)
+            result = _solve_impurity(problem, imp_params, chkpt)
             # Update the solver-agnostic results in Res. 
             Res.update(result.solver_agnostic_results())
             Res['mu_imp'] = problem.mu_shift
@@ -601,44 +614,41 @@ def _compute_weiss_fields(coqui_mpi, imp_results, imp_inputs, imp_params, iaft):
         )
 
 
-def _make_solvers(impurity_params_list, comm_size, screen_type):
+def _check_solver_adapter(imp_index, imp_params):
     """
-    Construct one impurity-solver backend per impurity block, once for the whole run.
-
-    Each backend is built from the block's ``solver`` table, checked against what the GW+EDMFT
-    setup needs (``check_solver_capabilities_for_gw_edmft``), and described in the log.
+    Look up the solver adapter of one impurity block before any solve: an unknown or
+    unimportable adapter, a chemical-potential search on a solver that cannot run one, and
+    solver parameters of the search without a search, fail here.
 
     Parameters
     ----------
-    impurity_params_list : list of dict
-        The ``edmft.impurity`` blocks, one per impurity, each with a ``solver`` table.
-    comm_size : int
-        Number of MPI ranks, for the backends that divide a Monte Carlo budget over ranks.
-    screen_type : str
-        The screening prescription of the run; anything but ``"rpa"`` needs backends that
-        return the impurity polarization.
-
-    Returns
-    -------
-    list of ImpuritySolver
-        The backends, in the order of ``impurity_params_list``.
+    imp_index : int
+    imp_params : dict
+        The ``edmft.impurity`` block, with its ``solver`` table.
 
     Raises
     ------
-    ValueError, ImportError, TypeError, KeyError
-        From ``make_solver`` (an unknown or unimportable backend, an invalid block) or from
-        the capability check (a search or a screening the backend cannot provide).
+    ValueError
+        An unknown ``solver.type``; the block asks for the chemical-potential search (a
+        ``chemical_potential`` entry) and the adapter has no ``solve_occupations``; or the
+        block has a ``solver_chemical_potential`` table and no ``chemical_potential`` entry.
+    ImportError
+        From ``get_solver_adapter``.
     """
-    solvers = []
-    for index, imp_params in enumerate(impurity_params_list):
-        solver = make_solver(imp_params['solver'], comm_size=comm_size)
-        check_solver_capabilities_for_gw_edmft(solver=solver, imp_params=imp_params, screen_type=screen_type)
-        coqui.app_log(1, f"Impurity {index}: {solver.describe()}\n")
-        solvers.append(solver)
-    return solvers
+    solver_block = imp_params['solver']
+    adapter = get_solver_adapter(solver_block['type'])
+    requested = imp_params.get('chemical_potential') is not None
+    if 'solver_chemical_potential' in imp_params and not requested:
+        raise ValueError(f"scf_driver::_check_solver_adapter: impurity block {imp_index} has a "
+                         f"'solver_chemical_potential' table but no 'chemical_potential' entry, which "
+                         f"is what requests the chemical-potential search")
+    if requested and not callable(getattr(adapter, 'solve_occupations', None)):
+        raise ValueError(f"scf_driver::_check_solver_adapter: the impurity chemical-potential search needs an "
+                         f"occupations-only solve, which the solver adapter {solver_block['type']!r} "
+                         f"does not provide (no solve_occupations)")
 
 
-def _degenerate_blocks(Input, imp_params, iaft, dlr_wmax, dlr_eps, solver):
+def _degenerate_blocks(Input, imp_params, iaft, dlr_wmax, dlr_eps):
     """
     Determine the degenerate groups of ``gf_struct`` blocks of one impurity. 
 
@@ -653,14 +663,13 @@ def _degenerate_blocks(Input, imp_params, iaft, dlr_wmax, dlr_eps, solver):
     Input : dict
         The impurity inputs; ``delta_iw`` and ``gf_struct`` are read.
     imp_params : dict
-        The impurity block; ``degenerate_blk`` and ``degenerate_blk_thresh`` are read.
+        The impurity block; ``degenerate_blk``, ``degenerate_blk_thresh`` and
+        ``real_hamiltonian`` are read: for a real problem the inference sees the real-forced
+        hybridization, as the backend will.
     iaft : IAFT
         The imaginary-axis transform of the crystal.
     dlr_wmax, dlr_eps : float
         DLR controls of the mesh the inference samples the hybridization on.
-    solver : ImpuritySolver
-        The impurity's backend; its ``complex_hamiltonian`` capability decides whether the
-        inference sees a real-forced hybridization, as the backend will.
 
     Returns
     -------
@@ -672,42 +681,54 @@ def _degenerate_blocks(Input, imp_params, iaft, dlr_wmax, dlr_eps, solver):
         degenerate_blk = coqui_dmft.analyze_degenerate_blocks(
             delta_iw=Input['delta_iw'], iaft=iaft, gf_struct=Input['gf_struct'],
             dlr_wmax=dlr_wmax, dlr_eps=dlr_eps, threshold=imp_params['degenerate_blk_thresh'],
-            force_real=not solver.capabilities.complex_hamiltonian)
+            force_real=imp_params.get('real_hamiltonian', True))
     if degenerate_blk is not None:
         coqui_dmft.print_degenerate_blks(degenerate_blk, Input['gf_struct'])
     return degenerate_blk
 
 
-def _solve_impurity(solver, problem, imp_params, chkpt):
+def _solve_impurity(problem, imp_params, chkpt):
     """
-    Impurity chemical-potential search (optional) followed by the production impurity solve.
+    Impurity chemical-potential search (optional) followed by the production impurity solve,
+    both through the solver adapter that ``imp_params["solver"]["type"]`` names.
 
     Parameters
     ----------
-    solver : ImpuritySolver
-        The backend of this impurity, built by ``_make_solvers``.
     problem : ImpurityProblem
         The problem of this iteration, built by the loop from its ``Input``. Its ``mu_shift``
         is updated in place by the search.
     imp_params : dict
-        The impurity block; its ``chemical_potential`` entry (``tolerance``, default 0.1)
-        requests the search, absent means no search.
+        The impurity block. Its ``chemical_potential`` entry requests the search (``tolerance``,
+        default 0.1; ``suppress_solver_output``, default ``True``, and ``solver_output_file``
+        for the solves of the search); absent means no search. Its own ``suppress_solver_output``
+        (default ``False``) and ``solver_output_file`` apply to the production solve.
     chkpt : dict or None
-        ``{"h5", "impurity", "iteration", "save"}`` handed to ``solver.solve``; the search
-        solves get a copy with ``save = False``.
+        ``{"h5", "impurity", "iteration", "save"}`` handed to the adapter; the search solves
+        get a copy with ``save = False``.
 
     Returns
     -------
     ImpurityResult
         The production result
     """
+    adapter = get_solver_adapter(imp_params['solver']['type'])
+    solver_params = {key: value for key, value in imp_params['solver'].items() if key != 'type'}
+
+    def solver_output(table, suppress_by_default):
+        if not table.get('suppress_solver_output', suppress_by_default):
+            return None
+        return table.get('solver_output_file') or os.devnull
+
     mu_params = imp_params.get('chemical_potential')
     if mu_params is not None:
+        search_params = dict(imp_params.get('solver_chemical_potential', {}))
         search_chkpt = None if chkpt is None else dict(chkpt, save=False)
 
         def compute_nelec_fcn(mu):
             problem.mu_shift = mu
-            return solver.solve(problem, occupations_only=True, chkpt=search_chkpt).density
+            return adapter.solve_occupations(problem, solver_params, search_params,
+                                             chkpt=search_chkpt,
+                                             solver_output=solver_output(mu_params, True)).density
 
         problem.mu_shift, _ = coqui_dmft.compute_mu_impurity(
             problem.target_density, compute_nelec_fcn,
@@ -715,7 +736,8 @@ def _solve_impurity(solver, problem, imp_params, chkpt):
             mu0=0.0, # always start from mu=0 s.t. mu_imp falls back to 0 at convergence
         )
 
-    result = solver.solve(problem, chkpt=chkpt)
+    result = adapter.solve(problem, solver_params, chkpt=chkpt,
+                           solver_output=solver_output(imp_params, False))
     # validate the result dimensions against the problem.
     result.validate(problem)
     coqui.app_log(1, f"Total impurity densities = {result.density}")
@@ -860,11 +882,9 @@ def solve_impurities_from_chkpt(coqui_mpi, *, dmft_iteration=-1, imp_indices=Non
         coqui_dmft.print_title_box(f"IMPURITY {imp_index}")
         imp_params = impurity_params_list[imp_index]
         Input = impurity_inputs[pos]
-        # absent in checkpoints written before the solver interface: require the polarization
-        screen_type = Input.get('screen_type', 'gw_edmft')
-        solver = make_solver(imp_params['solver'], comm_size=coqui_mpi.comm_size())
-        check_solver_capabilities_for_gw_edmft(solver=solver, imp_params=imp_params, screen_type=screen_type)
-        coqui.app_log(1, f"Impurity {imp_index}: {solver.describe()}\n")
+        _check_solver_adapter(imp_index, imp_params)
+        print_solver_parameters(imp_index, imp_params['solver'],
+                                imp_params.get('solver_chemical_potential'))
 
         Input['u_weiss_iw'] = coqui_dmft.fit_u_weiss(
             Input['u_weiss_iw'], iaft, imp_params.get("causal_projection")
@@ -896,17 +916,17 @@ def solve_impurities_from_chkpt(coqui_mpi, *, dmft_iteration=-1, imp_indices=Non
 
         # degenerate groups of blocks: the checkpoint's when it stores them, else as the loop
         if Input.get('degenerate_blk') is None:
-            Input['degenerate_blk'] = _degenerate_blocks(Input, imp_params, iaft, dlr_wmax, dlr_eps,
-                                                         solver)
+            Input['degenerate_blk'] = _degenerate_blocks(Input, imp_params, iaft, dlr_wmax, dlr_eps)
         problem = ImpurityProblem(
-            gf_struct=Input['gf_struct'], beta=iaft.beta, iaft=iaft, dlr_wmax=dlr_wmax,
+            gf_struct=Input['gf_struct'], iaft=iaft, dlr_wmax=dlr_wmax,
             dlr_eps=dlr_eps, h0_sab=Input['h0'], delta_wsab=Input['delta_iw'], v_abcd=Input['Vloc'],
             u_weiss_wabcd=Input['u_weiss_iw'], target_density=Input['density'],
-            occupations_sab=Input['occupations_sab'], degenerate_blk=Input['degenerate_blk'])
-        check_solver_capabilities_for_problem(solver=solver, problem=problem)
+            degenerate_blk=Input['degenerate_blk'],
+            real_hamiltonian=imp_params.get('real_hamiltonian', True),
+            h_int=imp_params.get('h_int', 'density'), screen_j=imp_params.get('screen_j', False))
         chkpt = {'h5': dmft_chkpt_h5, 'impurity': imp_index, 'iteration': dmft_iteration,
                  'save': save_results}
-        result = _solve_impurity(solver, problem, imp_params, chkpt)
+        result = _solve_impurity(problem, imp_params, chkpt)
         Res = {'gf_struct': Input['gf_struct']}
         Res.update(result.solver_agnostic_results())
         Res['mu_imp'] = problem.mu_shift
